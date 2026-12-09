@@ -2,7 +2,7 @@
 
 julia_version = "1.13.4"
 manifest_format = "2.1"
-project_hash = "b9a28489ce62453db566e625e3d25f599e4b3ff1"
+project_hash = "178f536c4dd0579dc46200500b9d7d824362695c"
 
 [[deps.ArgParse]]
 deps = ["Logging", "TextWrap"]

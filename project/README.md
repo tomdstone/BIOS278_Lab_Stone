@@ -1,0 +1,165 @@
+# Diffusion MRI pipeline: eddy correction + DTI fit
+
+A reproducible pipeline for diffusion-weighted images in a
+[BIDS](https://bids.neuroimaging.io) dataset. It runs two stages with
+[FSL](https://fsl.fmrib.ox.ac.uk):
+
+1. **Preprocessing** – brain mask from the first b0 (`bet`), then eddy-current
+   and motion correction (`eddy`), which also rotates the b-vectors.
+2. **Processing** – diffusion tensor fit (`dtifit`) on the corrected data,
+   giving FA, MD, eigenvalue and eigenvector maps.
+
+The pipeline is one Julia script, [pipeline.jl](pipeline.jl), that calls the FSL
+tools and records what it ran. A [Dockerfile](Dockerfile) packages the script
+with fixed versions of Julia, the Julia packages and FSL.
+
+## Run with Docker
+
+Build the image from this folder:
+
+```bash
+docker build -t dwi-pipeline:0.1.0 .
+```
+
+With no arguments the container prints the pipeline's help:
+
+```bash
+docker run --rm dwi-pipeline:0.1.0
+```
+
+To process a subject, mount the BIDS dataset and a folder for the results:
+
+```bash
+docker run --rm --user "$(id -u):$(id -g)" \
+    -v /path/to/bids:/data:ro \
+    -v /path/to/derivatives:/out \
+    dwi-pipeline:0.1.0 --bids-dir /data --output-dir /out --subject 01
+```
+
+- `--user` makes the results belong to you instead of root.
+- `:ro` mounts the dataset read-only, so give `--output-dir` explicitly; the
+  default output location is inside the dataset.
+- Use `--all` in place of `--subject 01` to process every subject.
+
+The image is about 2.4 GB. To build for an Intel/AMD (x86-64) machine from an
+Apple Silicon Mac, add `--platform linux/amd64` to the build command.
+
+## Run without Docker
+
+Requirements:
+
+- Julia 1.13.4
+- FSL 6.0.6 or newer (developed with 6.0.7.22), with `FSLDIR` set
+
+```bash
+# Once: install the exact package versions recorded in Manifest.toml
+julia --project=. -e 'using Pkg; Pkg.instantiate()'
+
+julia --project=. pipeline.jl --bids-dir /path/to/bids --subject 01
+```
+
+## Input
+
+Sessions are optional. The JSON sidecar is optional but recommended (see
+[Acquisition parameters](#acquisition-parameters)).
+
+```
+dataset/
+├── dataset_description.json
+└── sub-01/
+    └── dwi/
+        ├── sub-01_dwi.nii.gz
+        ├── sub-01_dwi.bval
+        ├── sub-01_dwi.bvec
+        └── sub-01_dwi.json
+```
+
+## Output
+
+Written as BIDS derivatives to `--output-dir` (default
+`<bids-dir>/derivatives/dwi_pipeline`):
+
+| File in `sub-01/dwi/` | Contents |
+| --- | --- |
+| `sub-01_desc-preproc_dwi.nii.gz`, `.bval`, `.bvec` | Corrected data and rotated b-vectors |
+| `sub-01_desc-preproc_dwi.json` | How the corrected data was made: input checksums, settings, versions, commands |
+| `sub-01_desc-brain_mask.nii.gz` | Brain mask |
+| `sub-01_model-tensor_param-<name>_dwimap.nii.gz` | Tensor maps: `fa`, `md`, `mo`, `s0`, `l1`–`l3`, `v1`–`v3`, `tensor` |
+| `sub-01_provenance.json` | Record of the latest run |
+
+`work/sub-01/` holds intermediate files, eddy's quality-control text files and
+`commands.log`, the exact commands that were run with their output.
+
+## Options
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `--bids-dir` | required | Path to the BIDS dataset |
+| `--subject` | | Subject to process, with or without the `sub-` prefix |
+| `--all` | | Process every subject |
+| `--output-dir` | `<bids-dir>/derivatives/dwi_pipeline` | Where to write results |
+| `--skip-preprocessing` | off | Do not run eddy; fit the tensor to the uncorrected data |
+| `--pe-direction` | from sidecar | Phase-encoding direction: `i`, `i-`, `j`, `j-`, `k` or `k-` |
+| `--readout-time` | from sidecar | Total readout time in seconds |
+| `--b0-threshold` | 50 | Volumes with a b-value at or below this count as b0 |
+| `--bet-f` | 0.3 | `bet` fractional intensity threshold (smaller gives a larger mask) |
+| `--seed` | 42 | Random seed passed to eddy |
+| `--threads` | 1 | CPU threads for eddy |
+
+The exit code is 0 on success, 1 if any subject failed and 2 for a bad argument
+or a missing FSL installation.
+
+## When eddy runs again
+
+Eddy is the slow step. A 32-volume, 2 mm dataset took about 13 minutes with 12
+threads on an Apple Silicon Mac. A rerun therefore reuses the corrected data when
+the output folder already holds it and `*_desc-preproc_dwi.json` shows it was
+made from the same input files (by checksum), the same settings and the same FSL
+and pipeline versions. Anything else runs eddy again.
+
+- To force a rerun, delete `*_desc-preproc_dwi.json`.
+- `--skip-preprocessing` leaves eddy out and does not touch existing corrected data.
+- The brain mask is always remade; it takes seconds.
+
+## Acquisition parameters
+
+Eddy needs the phase-encoding direction and total readout time. The pipeline
+reads `PhaseEncodingDirection` and `TotalReadoutTime` from the DWI's JSON
+sidecar; `--pe-direction` and `--readout-time` override them. If neither source
+has them, it falls back to `j` and 0.05 s and logs a warning.
+
+Without a fieldmap the sign and the readout time have little effect, but the
+phase-encoding **axis** must be right. Check the warning if you see it.
+
+## Reproducibility
+
+What is fixed:
+
+- **Julia packages** – [Manifest.toml](Manifest.toml) records the exact version
+  of every package, including indirect ones.
+- **FSL** – the Dockerfile installs four FSL packages at fixed versions
+  (`fsl-avwutils` 2209.6, `fsl-bet2` 2111.9, `fsl-eddy` 2602.0, `fsl-fdt` 2603.0).
+- **Julia** – the image is built on `julia:1.13.4-bookworm`.
+- **Eddy's random seed** – `--seed`, 42 by default.
+
+What to expect, measured on a small test dataset (22 volumes of the Stanford
+HARDI data, downsampled to 4 mm):
+
+- **Same machine or same image, 1 thread:** reruns are bit-for-bit identical.
+- **More than 1 thread:** eddy is faster but not exactly repeatable. Two runs
+  differed by about 0.001 in signal (mean signal about 200) and by up to 0.001
+  in FA. The thread count is recorded in `*_desc-preproc_dwi.json`.
+- **Container versus FSL installed on macOS:** results are close but not
+  identical. FA differed by 0.002 on average inside the brain mask; the masks
+  were identical. Use the container when results must match across machines.
+
+## Software
+
+- FSL – Jenkinson et al., *NeuroImage* 62:782–790 (2012). FSL is licensed for
+  non-commercial use, and that applies to the image as well.
+- `eddy` – Andersson & Sotiropoulos, *NeuroImage* 125:1063–1078 (2016).
+- `bet` – Smith, *Human Brain Mapping* 17:143–155 (2002).
+
+## Author
+
+Tom Stone – BIOS 278, Fall 2026. Pipeline version 0.1.0.

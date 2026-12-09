@@ -46,7 +46,7 @@ Output (BIDS derivatives, default <bids-dir>/derivatives/dwi_pipeline):
     work/sub-01/                                         intermediates, eddy QC text files, commands.log
 
 Usage:
-    # One-time setup: install the package versions fixed in Project.toml
+    # One-time setup: install the exact package versions recorded in Manifest.toml
     julia --project=. -e 'using Pkg; Pkg.instantiate()'
 
     # Single subject
@@ -68,7 +68,7 @@ Acquisition parameters:
     the warning if you see it.
 
 Requirements:
-    - Julia (developed with 1.13.4); ArgParse and JSON at the versions fixed in Project.toml
+    - Julia 1.13.4; packages at the exact versions recorded in Manifest.toml
     - FSL 6.0.6+ (developed with 6.0.7.22) with FSLDIR set
 
 Author: Tom Stone

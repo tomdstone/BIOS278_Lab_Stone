@@ -53,14 +53,14 @@ ENV FSLDIR=/opt/fsl \
 
 WORKDIR /opt/pipeline
 
-# Packages first, so editing the script does not reinstall them. Project.toml
-# fixes the exact versions of the packages the script uses (its [compat]
-# section); Julia writes the full resolved set to /opt/pipeline/Manifest.toml.
+# Packages first, so editing the script does not reinstall them. Manifest.toml
+# fixes the exact version of every Julia package, including indirect ones, so
+# every build installs the same set.
 #
 # LD_LIBRARY_PATH applies to this one command only. It is needed when an x86-64
 # image is built under emulation on Apple Silicon, where Julia's bundled zstd
 # otherwise loads Debian's older libzstd and the package download fails.
-COPY Project.toml ./
+COPY Project.toml Manifest.toml ./
 RUN LD_LIBRARY_PATH=/usr/local/julia/lib/julia julia -e 'using Pkg; Pkg.instantiate(); Pkg.precompile()' \
     && chmod -R a+rX /opt/julia-depot /opt/pipeline
 

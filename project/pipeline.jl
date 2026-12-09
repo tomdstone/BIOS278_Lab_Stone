@@ -36,7 +36,8 @@ BIDS input expected (sessions are optional):
                 sub-01_dwi.bvec
                 sub-01_dwi.json      (optional, see "Acquisition parameters")
 
-Output (BIDS derivatives, default <bids-dir>/derivatives/dwi_pipeline):
+Output (BIDS derivatives, default <bids-dir>/derivatives/dwi_pipeline; see
+"Default paths" for the container):
     sub-01/dwi/
         sub-01_desc-preproc_dwi.nii.gz / .bval / .bvec   corrected data
         sub-01_desc-preproc_dwi.json                     how the corrected data was made
@@ -58,6 +59,14 @@ Usage:
 
     # Tensor fit only, on the uncorrected data
     julia --project=. pipeline.jl --bids-dir /path/to/dataset --subject 01 --skip-preprocessing
+
+Default paths:
+    --bids-dir defaults to the environment variable DWI_PIPELINE_BIDS_DIR. When
+    --output-dir is not given, results go to the directory named by
+    DWI_PIPELINE_OUTPUT_DIR if that directory exists, and otherwise to
+    <bids-dir>/derivatives/dwi_pipeline. The container sets the two variables to
+    /data and /out, so mounting a dataset at /data (and, optionally, a results
+    folder at /out) is enough.
 
 Acquisition parameters:
     eddy needs the phase-encoding direction and total readout time. They are read
@@ -93,6 +102,11 @@ const PE_VECTORS = Dict(
 # Used only when the sidecar and the command line both lack the value.
 const FALLBACK_PE_DIRECTION = "j"     # anterior-posterior axis, the usual choice for axial EPI
 const FALLBACK_READOUT_TIME = 0.05    # seconds; placeholder suggested in the FSL eddy documentation
+
+# Environment variables that supply --bids-dir and --output-dir when the options
+# are not given. The container sets them to its mount points, /data and /out.
+const BIDS_DIR_VARIABLE = "DWI_PIPELINE_BIDS_DIR"
+const OUTPUT_DIR_VARIABLE = "DWI_PIPELINE_OUTPUT_DIR"
 
 const FSL_TOOLS = ["fslval", "fslroi", "bet", "dtifit"]
 const EDDY_CANDIDATES = ["eddy", "eddy_cpu"]
@@ -521,6 +535,16 @@ end
 # ----------------------------------------------------------------------------
 
 function parse_arguments(args)
+    default_bids_dir = get(ENV, BIDS_DIR_VARIABLE, nothing)
+    default_output_dir = get(ENV, OUTPUT_DIR_VARIABLE, nothing)
+    derivatives = "<bids-dir>/derivatives/$PIPELINE_NAME"
+    bids_dir_help = default_bids_dir === nothing ?
+        "path to the BIDS dataset (required unless $BIDS_DIR_VARIABLE is set)" :
+        "path to the BIDS dataset"
+    output_dir_help = default_output_dir === nothing ?
+        "derivatives directory (default: $derivatives)" :
+        "derivatives directory (default: $default_output_dir if it exists, otherwise $derivatives)"
+
     settings = ArgParseSettings(
         prog = "pipeline.jl",
         description = "Eddy-current correction and DTI fit for BIDS diffusion MRI data (FSL eddy + dtifit).",
@@ -529,15 +553,15 @@ function parse_arguments(args)
     )
     @add_arg_table! settings begin
         "--bids-dir"
-            help = "path to the BIDS dataset"
-            required = true
+            help = bids_dir_help
+            default = default_bids_dir
         "--subject"
             help = "subject to process, with or without the sub- prefix"
         "--all"
             help = "process every subject in the dataset"
             action = :store_true
         "--output-dir"
-            help = "derivatives directory (default: <bids-dir>/derivatives/$PIPELINE_NAME)"
+            help = output_dir_help
         "--skip-preprocessing"
             help = "do not run eddy; fit the tensor to the uncorrected data"
             action = :store_true
@@ -579,15 +603,30 @@ function main(args)
         return 2
     end
 
+    if options["bids-dir"] === nothing
+        @error "Specify --bids-dir (or set $BIDS_DIR_VARIABLE)"
+        return 2
+    end
     bids_dir = abspath(options["bids-dir"])
     if !isdir(bids_dir)
         @error "BIDS directory not found: $bids_dir"
         return 2
     end
+    if isempty(readdir(bids_dir))
+        @error "BIDS directory is empty: $bids_dir (in the container, mount the dataset there)"
+        return 2
+    end
     isfile(joinpath(bids_dir, "dataset_description.json")) ||
         @warn "No dataset_description.json in $bids_dir; this may not be a valid BIDS dataset."
 
-    output_dir = abspath(something(options["output-dir"], joinpath(bids_dir, "derivatives", PIPELINE_NAME)))
+    # --output-dir, else the directory named by the environment variable if it
+    # exists (in the container: /out, when something is mounted there), else
+    # the dataset's own derivatives folder.
+    preset_output_dir = get(ENV, OUTPUT_DIR_VARIABLE, "")
+    output_dir = abspath(
+        options["output-dir"] !== nothing ? options["output-dir"] :
+        isdir(preset_output_dir) ? preset_output_dir :
+        joinpath(bids_dir, "derivatives", PIPELINE_NAME))
     params = (
         skip_preprocessing = options["skip-preprocessing"],
         pe_direction = options["pe-direction"],
@@ -616,8 +655,13 @@ function main(args)
     @info "Output: $output_dir"
     @info "Subjects ($(length(subjects))): $(join(subjects, ", "))"
 
-    mkpath(output_dir)
-    write_dataset_description(output_dir, fsl)
+    try
+        mkpath(output_dir)
+        write_dataset_description(output_dir, fsl)
+    catch err
+        @error "Cannot write to the output directory $output_dir: $(sprint(showerror, err))"
+        return 2
+    end
 
     failed = String[]
     for subject in subjects

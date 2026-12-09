@@ -6,11 +6,15 @@
 # Run. With no arguments the container prints the pipeline's help:
 #     docker run --rm dwi-pipeline:0.1.0
 #
-# Process a subject. Mount the BIDS dataset read-only and a folder for results;
+# Process a subject. Mount the BIDS dataset at /data and a folder for results at
+# /out; the pipeline looks in those two places, so no path options are needed.
 # --user makes the results belong to you rather than to root:
 #     docker run --rm --user "$(id -u):$(id -g)" \
 #         -v /path/to/bids:/data:ro -v /path/to/derivatives:/out \
-#         dwi-pipeline:0.1.0 --bids-dir /data --output-dir /out --subject 01
+#         dwi-pipeline:0.1.0 --subject 01
+#
+# If nothing is mounted at /out, results go into the dataset itself, under
+# derivatives/dwi_pipeline; the dataset must then be mounted writable (no :ro).
 #
 # For an x86-64 cluster, build on Apple Silicon with:  --platform linux/amd64
 
@@ -45,11 +49,16 @@ LABEL org.opencontainers.image.title="dwi-pipeline" \
 COPY --from=fsl /opt/fsl /opt/fsl
 
 # The trailing colon in JULIA_DEPOT_PATH keeps Julia's built-in depots on the path.
+# The DWI_PIPELINE_* variables are the pipeline's defaults for --bids-dir and
+# --output-dir. /out is deliberately not created in the image: it exists only
+# when the user mounts a folder there, which is how the pipeline knows to use it.
 ENV FSLDIR=/opt/fsl \
     FSLOUTPUTTYPE=NIFTI_GZ \
     PATH=/opt/fsl/bin:$PATH \
     JULIA_PROJECT=/opt/pipeline \
-    JULIA_DEPOT_PATH=/opt/julia-depot:
+    JULIA_DEPOT_PATH=/opt/julia-depot: \
+    DWI_PIPELINE_BIDS_DIR=/data \
+    DWI_PIPELINE_OUTPUT_DIR=/out
 
 WORKDIR /opt/pipeline
 

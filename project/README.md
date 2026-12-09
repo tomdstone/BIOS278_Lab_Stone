@@ -27,19 +27,23 @@ With no arguments the container prints the pipeline's help:
 docker run --rm dwi-pipeline:0.1.0
 ```
 
-To process a subject, mount the BIDS dataset and a folder for the results:
+To process a subject, mount the BIDS dataset at `/data` and a folder for the
+results at `/out`. The pipeline looks in those two places, so no path options
+are needed:
 
 ```bash
 docker run --rm --user "$(id -u):$(id -g)" \
     -v /path/to/bids:/data:ro \
     -v /path/to/derivatives:/out \
-    dwi-pipeline:0.1.0 --bids-dir /data --output-dir /out --subject 01
+    dwi-pipeline:0.1.0 --subject 01
 ```
 
 - `--user` makes the results belong to you instead of root.
-- `:ro` mounts the dataset read-only, so give `--output-dir` explicitly; the
-  default output location is inside the dataset.
+- `:ro` mounts the dataset read-only, so the pipeline cannot change it.
 - Use `--all` in place of `--subject 01` to process every subject.
+- If nothing is mounted at `/out`, results go into the dataset itself, under
+  `derivatives/dwi_pipeline`. Mount the dataset without `:ro` in that case.
+- `--bids-dir` and `--output-dir` still work if you mount the folders elsewhere.
 
 The image is about 2.4 GB. To build for an Intel/AMD (x86-64) machine from an
 Apple Silicon Mac, add `--platform linux/amd64` to the build command.
@@ -94,10 +98,10 @@ Written as BIDS derivatives to `--output-dir` (default
 
 | Option | Default | Meaning |
 | --- | --- | --- |
-| `--bids-dir` | required | Path to the BIDS dataset |
+| `--bids-dir` | required; `/data` in the container | Path to the BIDS dataset |
 | `--subject` | | Subject to process, with or without the `sub-` prefix |
 | `--all` | | Process every subject |
-| `--output-dir` | `<bids-dir>/derivatives/dwi_pipeline` | Where to write results |
+| `--output-dir` | `<bids-dir>/derivatives/dwi_pipeline`; `/out` in the container if mounted | Where to write results |
 | `--skip-preprocessing` | off | Do not run eddy; fit the tensor to the uncorrected data |
 | `--pe-direction` | from sidecar | Phase-encoding direction: `i`, `i-`, `j`, `j-`, `k` or `k-` |
 | `--readout-time` | from sidecar | Total readout time in seconds |
@@ -106,8 +110,13 @@ Written as BIDS derivatives to `--output-dir` (default
 | `--seed` | 42 | Random seed passed to eddy |
 | `--threads` | 1 | CPU threads for eddy |
 
-The exit code is 0 on success, 1 if any subject failed and 2 for a bad argument
-or a missing FSL installation.
+The container's defaults come from two environment variables set in the
+Dockerfile, `DWI_PIPELINE_BIDS_DIR=/data` and `DWI_PIPELINE_OUTPUT_DIR=/out`.
+Outside the container you can set them yourself to avoid repeating the paths.
+The output variable is used only if the directory it names exists.
+
+The exit code is 0 on success, 1 if any subject failed and 2 for a bad argument,
+an unwritable output folder or a missing FSL installation.
 
 ## When eddy runs again
 

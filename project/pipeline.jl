@@ -8,6 +8,24 @@ Takes diffusion-weighted images from a BIDS dataset and runs two stages with FSL
   2. Processing     - diffusion tensor fit (dtifit) on the corrected data,
                       producing FA, MD, eigenvalue and eigenvector maps.
 
+The eddy step is slow (minutes to hours) and is not always repeated:
+
+  - It is reused when the output directory already holds corrected data made
+    from the same input files (by checksum), the same settings and the same FSL
+    and pipeline versions, as listed in *_desc-preproc_dwi.json. Anything else
+    runs eddy again. To force a rerun, delete that JSON file.
+  - --skip-preprocessing leaves eddy out entirely and fits the tensor to the
+    uncorrected data. Existing corrected data is left untouched.
+
+The brain mask is always remade; it takes seconds and the tensor fit needs it.
+
+Reproducibility of eddy:
+    With the fixed seed (--seed) and the default --threads 1, rerunning on the
+    same input gives bit-for-bit identical output. With more threads eddy is
+    faster but no longer exactly repeatable: on test data, two runs differed by
+    about 0.001 in signal (mean signal ~200) and up to 0.001 in FA. The thread
+    count used is recorded in *_desc-preproc_dwi.json.
+
 BIDS input expected (sessions are optional):
     dataset/
         dataset_description.json
@@ -21,9 +39,10 @@ BIDS input expected (sessions are optional):
 Output (BIDS derivatives, default <bids-dir>/derivatives/dwi_pipeline):
     sub-01/dwi/
         sub-01_desc-preproc_dwi.nii.gz / .bval / .bvec   corrected data
+        sub-01_desc-preproc_dwi.json                     how the corrected data was made
         sub-01_desc-brain_mask.nii.gz                    brain mask
         sub-01_model-tensor_param-<name>_dwimap.nii.gz   fa, md, mo, s0, l1-l3, v1-v3, tensor
-        sub-01_provenance.json                           inputs, parameters, versions, commands
+        sub-01_provenance.json                           record of the latest run
     work/sub-01/                                         intermediates, eddy QC text files, commands.log
 
 Usage:
@@ -33,9 +52,12 @@ Usage:
     # Single subject
     julia --project=. pipeline.jl --bids-dir /path/to/dataset --subject 01
 
-    # All subjects, custom output location, more threads
+    # All subjects, custom output location, faster eddy (see "Reproducibility of eddy")
     julia --project=. pipeline.jl --bids-dir /path/to/dataset --all \
         --output-dir /path/to/derivatives --threads 8
+
+    # Tensor fit only, on the uncorrected data
+    julia --project=. pipeline.jl --bids-dir /path/to/dataset --subject 01 --skip-preprocessing
 
 Acquisition parameters:
     eddy needs the phase-encoding direction and total readout time. They are read
@@ -242,13 +264,13 @@ sha256_file(path) = bytes2hex(open(sha256, path))
 # ----------------------------------------------------------------------------
 
 """
-    preprocess(dwi, bval, bvec, bvals, acquisition, params, fsl, work_dir, log_file, commands)
+    make_brain_mask(dwi, bvals, params, work_dir, log_file, commands) -> String
 
-Brain-mask the first b0, then correct eddy-current distortion and head motion
-with FSL eddy. Returns the paths of the corrected image, rotated b-vectors and
-brain mask inside `work_dir`.
+Extract the first b0 volume and brain-mask it with FSL bet. Returns the path
+of the mask inside `work_dir`. This always runs: it takes seconds, and both
+eddy and the tensor fit need the mask.
 """
-function preprocess(dwi, bval, bvec, bvals, acquisition, params, fsl, work_dir, log_file, commands)
+function make_brain_mask(dwi, bvals, params, work_dir, log_file, commands)
     # FSL counts volumes from 0
     b0_index = findfirst(<=(params.b0_threshold), bvals) - 1
     b0 = joinpath(work_dir, "b0.nii.gz")
@@ -256,21 +278,47 @@ function preprocess(dwi, bval, bvec, bvals, acquisition, params, fsl, work_dir, 
 
     b0_brain = joinpath(work_dir, "b0_brain.nii.gz")
     run_logged(`bet $b0 $b0_brain -m -f $(params.bet_f)`, log_file, commands)
-    mask = joinpath(work_dir, "b0_brain_mask.nii.gz")
+    return joinpath(work_dir, "b0_brain_mask.nii.gz")
+end
 
+
+"""
+    correct_eddy(dwi, bval, bvec, mask, n_volumes, acquisition, params, fsl, work_dir, log_file, commands)
+
+Correct eddy-current distortion and head motion with FSL eddy. Returns the
+paths of the corrected image and rotated b-vectors inside `work_dir`.
+"""
+function correct_eddy(dwi, bval, bvec, mask, n_volumes, acquisition, params, fsl, work_dir, log_file, commands)
     # One acquisition (one line in acqparams), so every volume indexes line 1.
     acqparams = joinpath(work_dir, "acqparams.txt")
     write(acqparams, join((PE_VECTORS[acquisition.pe_direction]..., acquisition.readout_time), " ") * "\n")
     index = joinpath(work_dir, "index.txt")
-    write(index, join(fill("1", length(bvals)), " ") * "\n")
+    write(index, join(fill("1", n_volumes), " ") * "\n")
 
-    # --initrand fixes eddy's random voxel selection so reruns give the same result.
+    # --initrand seeds eddy's otherwise random voxel selection. With one thread
+    # that makes reruns bit-for-bit identical; with more, results differ in the
+    # last digits from run to run.
     eddy_base = joinpath(work_dir, "eddy")
     run_logged(`$(fsl.eddy) diffusion --imain=$dwi --mask=$mask --acqp=$acqparams --index=$index
                 --bvecs=$bvec --bvals=$bval --out=$eddy_base
                 --initrand=$(params.seed) --nthr=$(params.threads)`, log_file, commands)
 
-    return (dwi = eddy_base * ".nii.gz", bvec = eddy_base * ".eddy_rotated_bvecs", mask = mask)
+    return (dwi = eddy_base * ".nii.gz", bvec = eddy_base * ".eddy_rotated_bvecs")
+end
+
+
+"""
+    preprocessing_is_current(record_file, basis, files) -> Bool
+
+Whether an earlier preprocessing result can be reused: its output `files` all
+exist and the record written alongside them lists the same `basis` (input
+checksums, parameters and software versions that determine the result).
+"""
+function preprocessing_is_current(record_file, basis, files)
+    all(isfile, files) && isfile(record_file) || return false
+    record = JSON.parsefile(record_file)
+    expected = JSON.parse(JSON.json(basis))    # same types as the parsed record
+    return all(haskey(record, key) && record[key] == value for (key, value) in expected)
 end
 
 
@@ -302,7 +350,8 @@ end
 """
     process_run(dwi_file, bids_dir, output_dir, params, fsl)
 
-Run both stages on one DWI image and write BIDS-derivative outputs plus a
+Process one DWI image: brain mask, eddy correction (run, reused from an earlier
+run, or skipped), then the tensor fit. Writes BIDS-derivative outputs plus a
 provenance record.
 """
 function process_run(dwi_file, bids_dir, output_dir, params, fsl)
@@ -313,69 +362,114 @@ function process_run(dwi_file, bids_dir, output_dir, params, fsl)
 
     n_volumes = parse(Int, strip(readchomp(`fslval $dwi_file dim4`)))
     bvals = read_gradients(bval_file, bvec_file, n_volumes, params.b0_threshold)
-    acquisition = acquisition_parameters(sidecar, params.pe_direction, params.readout_time)
-    @info "$n_volumes volumes, $(count(<=(params.b0_threshold), bvals)) b0; " *
-          "phase encoding $(acquisition.pe_direction), readout $(acquisition.readout_time) s"
+    @info "$n_volumes volumes, $(count(<=(params.b0_threshold), bvals)) b0"
+    inputs = [(file = relpath(file, bids_dir), sha256 = sha256_file(file))
+              for file in (dwi_file, bval_file, bvec_file, sidecar) if isfile(file)]
 
     out_dir = joinpath(output_dir, relpath(dirname(dwi_file), bids_dir))
     work_dir = joinpath(output_dir, "work", prefix)
     mkpath(out_dir)
     mkpath(work_dir)
     log_file = joinpath(work_dir, "commands.log")
-    write(log_file, "$PIPELINE_NAME $PIPELINE_VERSION, started $(now(UTC)) UTC\n")
+    open(io -> println(io, "\n# $PIPELINE_NAME $PIPELINE_VERSION, started $(now(UTC)) UTC"), log_file, "a")
     commands = String[]
 
-    @info "Stage 1/2: preprocessing (eddy-current and motion correction)"
-    preprocessed = preprocess(dwi_file, bval_file, bvec_file, bvals, acquisition, params, fsl,
-                              work_dir, log_file, commands)
-
-    @info "Stage 2/2: diffusion tensor fit"
-    dti_maps = fit_dti(preprocessed.dwi, bval_file, preprocessed.bvec, preprocessed.mask,
-                       work_dir, log_file, commands)
-
-    # Move results out of the work directory under BIDS-derivative names.
+    # Results leave the work directory under BIDS-derivative names.
     out_base = joinpath(out_dir, prefix)
     outputs = String[]
     publish(move, source, destination) = (move(source, destination; force = true); push!(outputs, destination))
-    publish(mv, preprocessed.dwi, out_base * "_desc-preproc_dwi.nii.gz")
-    publish(cp, preprocessed.bvec, out_base * "_desc-preproc_dwi.bvec")
-    publish(cp, bval_file, out_base * "_desc-preproc_dwi.bval")
-    publish(cp, preprocessed.mask, out_base * "_desc-brain_mask.nii.gz")
-    for map in dti_maps
+    timestamp() = Dates.format(now(UTC), dateformat"yyyy-mm-ddTHH:MM:SS")
+
+    @info "Stage 1/2: preprocessing"
+    mask = out_base * "_desc-brain_mask.nii.gz"
+    publish(cp, make_brain_mask(dwi_file, bvals, params, work_dir, log_file, commands), mask)
+
+    preproc_dwi = out_base * "_desc-preproc_dwi.nii.gz"
+    preproc_bvec = out_base * "_desc-preproc_dwi.bvec"
+    preproc_bval = out_base * "_desc-preproc_dwi.bval"
+    preproc_record = out_base * "_desc-preproc_dwi.json"
+
+    if params.skip_preprocessing
+        @info "Eddy correction skipped (--skip-preprocessing); the tensor is fitted to the uncorrected data"
+        preprocessing = "skipped"
+        fit_dwi, fit_bvec = dwi_file, bvec_file
+    else
+        acquisition = acquisition_parameters(sidecar, params.pe_direction, params.readout_time)
+        @info "Phase encoding $(acquisition.pe_direction), readout $(acquisition.readout_time) s"
+
+        # Everything that determines eddy's output. The thread count is left
+        # out: it is a resource setting, recorded below but not compared.
+        basis = (
+            pipeline_version = PIPELINE_VERSION,
+            fsl_version = fsl.version,
+            inputs = inputs,
+            b0_threshold = params.b0_threshold,
+            bet_fractional_intensity = params.bet_f,
+            eddy_seed = params.seed,
+            phase_encoding_direction = acquisition.pe_direction,
+            total_readout_time = acquisition.readout_time,
+        )
+
+        if preprocessing_is_current(preproc_record, basis, (preproc_dwi, preproc_bvec, preproc_bval))
+            @info "Eddy correction already done with the same inputs and settings; reusing $(basename(preproc_dwi))"
+            preprocessing = "reused"
+        else
+            isfile(preproc_record) &&
+                @info "Existing preprocessed data does not match the current inputs or settings; running eddy again"
+            @info "Running eddy-current and motion correction (the slow step)"
+            corrected = correct_eddy(dwi_file, bval_file, bvec_file, mask, n_volumes, acquisition, params, fsl,
+                                     work_dir, log_file, commands)
+            publish(mv, corrected.dwi, preproc_dwi)
+            publish(cp, corrected.bvec, preproc_bvec)
+            publish(cp, bval_file, preproc_bval)
+
+            # Written last, so an interrupted run never leaves a record that looks reusable.
+            record = (; basis...,
+                phase_encoding_direction_source = acquisition.pe_direction_source,
+                total_readout_time_source = acquisition.readout_time_source,
+                eddy_threads = params.threads,
+                eddy_executable = fsl.eddy,
+                timestamp_utc = timestamp(),
+                commands = copy(commands),
+            )
+            write(preproc_record, JSON.json(record; pretty = true) * "\n")
+            push!(outputs, preproc_record)
+            preprocessing = "run"
+        end
+        fit_dwi, fit_bvec = preproc_dwi, preproc_bvec
+    end
+
+    @info "Stage 2/2: diffusion tensor fit"
+    for map in fit_dti(fit_dwi, bval_file, fit_bvec, mask, work_dir, log_file, commands)
         parameter = lowercase(match(r"^dti_(\w+)\.nii\.gz$", basename(map)).captures[1])
         publish(mv, map, out_base * "_model-tensor_param-$(parameter)_dwimap.nii.gz")
     end
 
     provenance = (
         pipeline = (name = PIPELINE_NAME, version = PIPELINE_VERSION),
-        timestamp_utc = Dates.format(now(UTC), dateformat"yyyy-mm-ddTHH:MM:SS"),
-        inputs = [(file = relpath(file, bids_dir), sha256 = sha256_file(file))
-                  for file in (dwi_file, bval_file, bvec_file, sidecar) if isfile(file)],
+        timestamp_utc = timestamp(),
+        inputs = inputs,
+        preprocessing = (
+            status = preprocessing,
+            record = preprocessing == "skipped" ? nothing : relpath(preproc_record, output_dir),
+        ),
         parameters = (
             b0_threshold = params.b0_threshold,
             bet_fractional_intensity = params.bet_f,
-            eddy_seed = params.seed,
-            eddy_threads = params.threads,
-            phase_encoding_direction = acquisition.pe_direction,
-            phase_encoding_direction_source = acquisition.pe_direction_source,
-            total_readout_time = acquisition.readout_time,
-            total_readout_time_source = acquisition.readout_time_source,
         ),
         software = (
             julia = string(VERSION),
             ArgParse = string(pkgversion(ArgParse)),
             JSON = string(pkgversion(JSON)),
             fsl = fsl.version,
-            eddy_executable = fsl.eddy,
             platform = Sys.MACHINE,
         ),
         commands = commands,
         outputs = [relpath(file, output_dir) for file in outputs],
     )
-    provenance_file = out_base * "_provenance.json"
-    write(provenance_file, JSON.json(provenance; pretty = true) * "\n")
+    write(out_base * "_provenance.json", JSON.json(provenance; pretty = true) * "\n")
 
-    @info "Finished $prefix: $(length(outputs)) files in $out_dir"
+    @info "Finished $prefix: wrote $(length(outputs)) files to $out_dir"
     return nothing
 end
 
@@ -426,6 +520,9 @@ function parse_arguments(args)
             action = :store_true
         "--output-dir"
             help = "derivatives directory (default: <bids-dir>/derivatives/$PIPELINE_NAME)"
+        "--skip-preprocessing"
+            help = "do not run eddy; fit the tensor to the uncorrected data"
+            action = :store_true
         "--pe-direction"
             help = "phase-encoding direction (i, i-, j, j-, k, k-); overrides the JSON sidecar"
         "--readout-time"
@@ -440,13 +537,13 @@ function parse_arguments(args)
             arg_type = Float64
             default = 0.3
         "--seed"
-            help = "random seed passed to eddy (--initrand) so reruns are reproducible; must be positive"
+            help = "random seed passed to eddy (--initrand); must be positive"
             arg_type = Int
             default = 42
         "--threads"
-            help = "number of CPU threads for eddy"
+            help = "number of CPU threads for eddy; more is faster, but only 1 gives bit-for-bit identical reruns"
             arg_type = Int
-            default = 4
+            default = 1
     end
     return parse_args(args, settings)
 end
@@ -474,6 +571,7 @@ function main(args)
 
     output_dir = abspath(something(options["output-dir"], joinpath(bids_dir, "derivatives", PIPELINE_NAME)))
     params = (
+        skip_preprocessing = options["skip-preprocessing"],
         pe_direction = options["pe-direction"],
         readout_time = options["readout-time"],
         b0_threshold = options["b0-threshold"],

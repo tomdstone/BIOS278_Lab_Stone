@@ -172,3 +172,5 @@ HARDI data, downsampled to 4 mm):
 ## Author
 
 Tom Stone – BIOS 278, Fall 2026. Pipeline version 0.1.0.
+
+Built with Claude Code

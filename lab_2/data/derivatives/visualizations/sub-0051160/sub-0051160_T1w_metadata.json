@@ -1,12 +1,12 @@
 {
-  "timestamp": "2026-11-17T15:20:13.314620",
+  "timestamp": "2026-11-17T23:57:44.174933",
   "subject": "0051160",
   "modality": "T1w",
   "files_processed": [
-    "lab_2/data/sub-0051160/anat/sub-0051160_T1w.nii.gz"
+    "/data/sub-0051160/anat/sub-0051160_T1w.nii.gz"
   ],
   "software_versions": {
-    "python": "3.10.22 | packaged by conda-forge | (main, Oct  6 2026, 22:55:54) [Clang 19.1.7 ]",
+    "python": "3.10.22 (main, Oct  6 2026, 02:10:01) [GCC 14.2.0]",
     "nibabel": "5.2.0",
     "nilearn": "0.10.3"
   }

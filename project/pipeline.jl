@@ -1,0 +1,529 @@
+#=
+BIDS Diffusion MRI Pipeline: eddy-current correction + DTI fit
+
+Takes diffusion-weighted images from a BIDS dataset and runs two stages with FSL:
+
+  1. Preprocessing  - brain mask from the first b0 (bet), then eddy-current and
+                      motion correction (eddy), which also rotates the b-vectors.
+  2. Processing     - diffusion tensor fit (dtifit) on the corrected data,
+                      producing FA, MD, eigenvalue and eigenvector maps.
+
+BIDS input expected (sessions are optional):
+    dataset/
+        dataset_description.json
+        sub-01/
+            dwi/
+                sub-01_dwi.nii.gz
+                sub-01_dwi.bval
+                sub-01_dwi.bvec
+                sub-01_dwi.json      (optional, see "Acquisition parameters")
+
+Output (BIDS derivatives, default <bids-dir>/derivatives/dwi_pipeline):
+    sub-01/dwi/
+        sub-01_desc-preproc_dwi.nii.gz / .bval / .bvec   corrected data
+        sub-01_desc-brain_mask.nii.gz                    brain mask
+        sub-01_model-tensor_param-<name>_dwimap.nii.gz   fa, md, mo, s0, l1-l3, v1-v3, tensor
+        sub-01_provenance.json                           inputs, parameters, versions, commands
+    work/sub-01/                                         intermediates, eddy QC text files, commands.log
+
+Usage:
+    # One-time setup: install the exact package versions recorded in Manifest.toml
+    julia --project=. -e 'using Pkg; Pkg.instantiate()'
+
+    # Single subject
+    julia --project=. pipeline.jl --bids-dir /path/to/dataset --subject 01
+
+    # All subjects, custom output location, more threads
+    julia --project=. pipeline.jl --bids-dir /path/to/dataset --all \
+        --output-dir /path/to/derivatives --threads 8
+
+Acquisition parameters:
+    eddy needs the phase-encoding direction and total readout time. They are read
+    from PhaseEncodingDirection and TotalReadoutTime in the DWI's JSON sidecar, or
+    from --pe-direction / --readout-time. If neither is available the pipeline falls back
+    to "j" and 0.05 s and logs a warning. Without a fieldmap the sign and readout
+    time have little effect, but the phase-encoding AXIS must be right, so check
+    the warning if you see it.
+
+Requirements:
+    - Julia 1.10+ (developed with 1.13.4); packages pinned in Manifest.toml
+    - FSL 6.0.6+ (developed with 6.0.7.22) with FSLDIR set
+
+Author: Tom Stone
+Version: 0.1.0
+=#
+
+using ArgParse
+using Dates
+using JSON
+using SHA
+
+const PIPELINE_NAME = "dwi_pipeline"
+const PIPELINE_VERSION = "0.1.0"
+
+# BIDS PhaseEncodingDirection -> unit vector written to eddy's --acqp file
+const PE_VECTORS = Dict(
+    "i" => (1, 0, 0), "i-" => (-1, 0, 0),
+    "j" => (0, 1, 0), "j-" => (0, -1, 0),
+    "k" => (0, 0, 1), "k-" => (0, 0, -1),
+)
+
+# Used only when the sidecar and the command line both lack the value.
+const FALLBACK_PE_DIRECTION = "j"     # anterior-posterior axis, the usual choice for axial EPI
+const FALLBACK_READOUT_TIME = 0.05    # seconds; placeholder suggested in the FSL eddy documentation
+
+const FSL_TOOLS = ["fslval", "fslroi", "bet", "dtifit"]
+const EDDY_CANDIDATES = ["eddy", "eddy_cpu"]
+
+
+# ----------------------------------------------------------------------------
+# FSL
+# ----------------------------------------------------------------------------
+
+"""
+    setup_fsl() -> NamedTuple
+
+Check that FSL is installed, make its tools visible to child processes, and
+force compressed NIfTI output. Returns the FSL directory, version, and the
+eddy executable to use.
+"""
+function setup_fsl()
+    fsldir = get(ENV, "FSLDIR", "")
+    isdir(fsldir) || error("FSLDIR is not set or does not point to a directory. " *
+                           "Install FSL and source its setup script first.")
+
+    ENV["FSLOUTPUTTYPE"] = "NIFTI_GZ"
+    ENV["PATH"] = join([joinpath(fsldir, "share", "fsl", "bin"), joinpath(fsldir, "bin"), ENV["PATH"]], ":")
+
+    missing_tools = filter(tool -> Sys.which(tool) === nothing, FSL_TOOLS)
+    isempty(missing_tools) || error("FSL tools not found on PATH: $(join(missing_tools, ", "))")
+
+    eddy_index = findfirst(name -> Sys.which(name) !== nothing, EDDY_CANDIDATES)
+    eddy_index === nothing && error("No eddy executable found (looked for $(join(EDDY_CANDIDATES, ", ")))")
+
+    version_file = joinpath(fsldir, "etc", "fslversion")
+    version = isfile(version_file) ? strip(read(version_file, String)) : "unknown"
+
+    return (dir = fsldir, version = String(version), eddy = EDDY_CANDIDATES[eddy_index])
+end
+
+
+"""
+    run_logged(cmd, log_file, commands)
+
+Run an external command, appending its output to `log_file` and its command
+line to `commands` (kept for the provenance record). Throws if it fails.
+"""
+function run_logged(cmd::Cmd, log_file::AbstractString, commands::Vector{String})
+    command_line = join(cmd.exec, " ")
+    @info "Running: $command_line"
+    push!(commands, command_line)
+
+    process = open(log_file, "a") do io
+        println(io, "\n\$ ", command_line)
+        flush(io)
+        run(pipeline(ignorestatus(cmd); stdout = io, stderr = io))
+    end
+    success(process) || error("Command failed with exit code $(process.exitcode): $command_line\n" *
+                              "See the log for details: $log_file")
+    return nothing
+end
+
+
+# ----------------------------------------------------------------------------
+# Inputs
+# ----------------------------------------------------------------------------
+
+"""
+    get_subjects(bids_dir) -> Vector{String}
+
+Subject labels (without the `sub-` prefix) found in the dataset.
+"""
+function get_subjects(bids_dir::AbstractString)
+    return [replace(name, r"^sub-" => "") for name in sort(readdir(bids_dir))
+            if startswith(name, "sub-") && isdir(joinpath(bids_dir, name))]
+end
+
+
+"""
+    find_dwi_runs(bids_dir, subject) -> Vector{String}
+
+All `*_dwi.nii[.gz]` images for a subject, in `sub-X/dwi` and `sub-X/ses-*/dwi`.
+"""
+function find_dwi_runs(bids_dir::AbstractString, subject::AbstractString)
+    subject_dir = joinpath(bids_dir, "sub-$subject")
+    isdir(subject_dir) || error("Subject directory not found: $subject_dir")
+
+    dwi_dirs = [joinpath(subject_dir, "dwi")]
+    for name in sort(readdir(subject_dir))
+        startswith(name, "ses-") && push!(dwi_dirs, joinpath(subject_dir, name, "dwi"))
+    end
+
+    runs = String[]
+    for dwi_dir in filter(isdir, dwi_dirs), name in sort(readdir(dwi_dir))
+        occursin(r"_dwi\.nii(\.gz)?$", name) && push!(runs, joinpath(dwi_dir, name))
+    end
+    isempty(runs) && error("No *_dwi.nii[.gz] files found for sub-$subject under $subject_dir")
+    return runs
+end
+
+
+"""
+    read_gradients(bval_file, bvec_file, n_volumes, b0_threshold) -> Vector{Float64}
+
+Read the b-values and check that the gradient tables are complete, match the
+image, and are sufficient for a tensor fit. Returns the b-values.
+"""
+function read_gradients(bval_file, bvec_file, n_volumes::Integer, b0_threshold::Real)
+    for file in (bval_file, bvec_file)
+        isfile(file) || error("Gradient file not found: $file")
+    end
+
+    bvals = parse.(Float64, split(read(bval_file, String)))
+    length(bvals) == n_volumes ||
+        error("$(basename(bval_file)) has $(length(bvals)) b-values but the image has $n_volumes volumes")
+
+    bvec_rows = [split(line) for line in eachline(bvec_file) if !isempty(strip(line))]
+    length(bvec_rows) == 3 && all(row -> length(row) == n_volumes, bvec_rows) ||
+        error("$(basename(bvec_file)) must have 3 rows of $n_volumes values (FSL format)")
+
+    n_b0 = count(<=(b0_threshold), bvals)
+    n_b0 >= 1 || error("No b0 volumes found (b <= $b0_threshold)")
+    n_volumes - n_b0 >= 6 ||
+        error("A tensor fit needs at least 6 diffusion-weighted volumes, found $(n_volumes - n_b0)")
+
+    return bvals
+end
+
+
+"""
+    acquisition_parameters(sidecar, pe_direction_override, readout_override) -> NamedTuple
+
+Phase-encoding direction and total readout time for eddy, taken from the
+command line, then the JSON sidecar, then the documented fallbacks. The source
+of each value is returned so it can be recorded.
+"""
+function acquisition_parameters(sidecar, pe_direction_override, readout_override)
+    metadata = isfile(sidecar) ? JSON.parsefile(sidecar) : Dict{String,Any}()
+
+    pe_direction, pe_direction_source =
+        if pe_direction_override !== nothing
+            pe_direction_override, "command line"
+        elseif haskey(metadata, "PhaseEncodingDirection")
+            metadata["PhaseEncodingDirection"], "sidecar"
+        else
+            @warn "PhaseEncodingDirection not found in $(basename(sidecar)); assuming \"$FALLBACK_PE_DIRECTION\". " *
+                  "Pass --pe-direction if the phase-encoding axis is different."
+            FALLBACK_PE_DIRECTION, "fallback"
+        end
+    haskey(PE_VECTORS, pe_direction) ||
+        error("Unsupported PhaseEncodingDirection \"$pe_direction\" (expected one of $(join(sort(collect(keys(PE_VECTORS))), ", ")))")
+
+    readout_time, readout_time_source =
+        if readout_override !== nothing
+            readout_override, "command line"
+        elseif haskey(metadata, "TotalReadoutTime")
+            Float64(metadata["TotalReadoutTime"]), "sidecar"
+        else
+            @warn "TotalReadoutTime not found in $(basename(sidecar)); using $FALLBACK_READOUT_TIME s."
+            FALLBACK_READOUT_TIME, "fallback"
+        end
+    readout_time > 0 || error("Total readout time must be positive, got $readout_time")
+
+    return (; pe_direction, pe_direction_source, readout_time, readout_time_source)
+end
+
+
+sha256_file(path) = bytes2hex(open(sha256, path))
+
+
+# ----------------------------------------------------------------------------
+# Stage 1: preprocessing
+# ----------------------------------------------------------------------------
+
+"""
+    preprocess(dwi, bval, bvec, bvals, acquisition, params, fsl, work_dir, log_file, commands)
+
+Brain-mask the first b0, then correct eddy-current distortion and head motion
+with FSL eddy. Returns the paths of the corrected image, rotated b-vectors and
+brain mask inside `work_dir`.
+"""
+function preprocess(dwi, bval, bvec, bvals, acquisition, params, fsl, work_dir, log_file, commands)
+    # FSL counts volumes from 0
+    b0_index = findfirst(<=(params.b0_threshold), bvals) - 1
+    b0 = joinpath(work_dir, "b0.nii.gz")
+    run_logged(`fslroi $dwi $b0 $b0_index 1`, log_file, commands)
+
+    b0_brain = joinpath(work_dir, "b0_brain.nii.gz")
+    run_logged(`bet $b0 $b0_brain -m -f $(params.bet_f)`, log_file, commands)
+    mask = joinpath(work_dir, "b0_brain_mask.nii.gz")
+
+    # One acquisition (one line in acqparams), so every volume indexes line 1.
+    acqparams = joinpath(work_dir, "acqparams.txt")
+    write(acqparams, join((PE_VECTORS[acquisition.pe_direction]..., acquisition.readout_time), " ") * "\n")
+    index = joinpath(work_dir, "index.txt")
+    write(index, join(fill("1", length(bvals)), " ") * "\n")
+
+    # --initrand fixes eddy's random voxel selection so reruns give the same result.
+    eddy_base = joinpath(work_dir, "eddy")
+    run_logged(`$(fsl.eddy) diffusion --imain=$dwi --mask=$mask --acqp=$acqparams --index=$index
+                --bvecs=$bvec --bvals=$bval --out=$eddy_base
+                --initrand=$(params.seed) --nthr=$(params.threads)`, log_file, commands)
+
+    return (dwi = eddy_base * ".nii.gz", bvec = eddy_base * ".eddy_rotated_bvecs", mask = mask)
+end
+
+
+# ----------------------------------------------------------------------------
+# Stage 2: tensor fit
+# ----------------------------------------------------------------------------
+
+"""
+    fit_dti(dwi, bval, bvec, mask, work_dir, log_file, commands) -> Vector{String}
+
+Fit the diffusion tensor with FSL dtifit. Returns the paths of the maps it
+wrote (dti_FA, dti_MD, ...) inside `work_dir`.
+"""
+function fit_dti(dwi, bval, bvec, mask, work_dir, log_file, commands)
+    dti_base = joinpath(work_dir, "dti")
+    run_logged(`dtifit --data=$dwi --mask=$mask --bvecs=$bvec --bvals=$bval --out=$dti_base`,
+               log_file, commands)
+
+    maps = [joinpath(work_dir, name) for name in sort(readdir(work_dir)) if occursin(r"^dti_\w+\.nii\.gz$", name)]
+    isempty(maps) && error("dtifit finished but wrote no maps to $work_dir")
+    return maps
+end
+
+
+# ----------------------------------------------------------------------------
+# One DWI run, start to finish
+# ----------------------------------------------------------------------------
+
+"""
+    process_run(dwi_file, bids_dir, output_dir, params, fsl)
+
+Run both stages on one DWI image and write BIDS-derivative outputs plus a
+provenance record.
+"""
+function process_run(dwi_file, bids_dir, output_dir, params, fsl)
+    prefix = replace(basename(dwi_file), r"_dwi\.nii(\.gz)?$" => "")
+    source_base = joinpath(dirname(dwi_file), prefix * "_dwi")
+    bval_file, bvec_file, sidecar = source_base .* (".bval", ".bvec", ".json")
+    @info "Processing $prefix"
+
+    n_volumes = parse(Int, strip(readchomp(`fslval $dwi_file dim4`)))
+    bvals = read_gradients(bval_file, bvec_file, n_volumes, params.b0_threshold)
+    acquisition = acquisition_parameters(sidecar, params.pe_direction, params.readout_time)
+    @info "$n_volumes volumes, $(count(<=(params.b0_threshold), bvals)) b0; " *
+          "phase encoding $(acquisition.pe_direction), readout $(acquisition.readout_time) s"
+
+    out_dir = joinpath(output_dir, relpath(dirname(dwi_file), bids_dir))
+    work_dir = joinpath(output_dir, "work", prefix)
+    mkpath(out_dir)
+    mkpath(work_dir)
+    log_file = joinpath(work_dir, "commands.log")
+    write(log_file, "$PIPELINE_NAME $PIPELINE_VERSION, started $(now(UTC)) UTC\n")
+    commands = String[]
+
+    @info "Stage 1/2: preprocessing (eddy-current and motion correction)"
+    preprocessed = preprocess(dwi_file, bval_file, bvec_file, bvals, acquisition, params, fsl,
+                              work_dir, log_file, commands)
+
+    @info "Stage 2/2: diffusion tensor fit"
+    dti_maps = fit_dti(preprocessed.dwi, bval_file, preprocessed.bvec, preprocessed.mask,
+                       work_dir, log_file, commands)
+
+    # Move results out of the work directory under BIDS-derivative names.
+    out_base = joinpath(out_dir, prefix)
+    outputs = String[]
+    publish(move, source, destination) = (move(source, destination; force = true); push!(outputs, destination))
+    publish(mv, preprocessed.dwi, out_base * "_desc-preproc_dwi.nii.gz")
+    publish(cp, preprocessed.bvec, out_base * "_desc-preproc_dwi.bvec")
+    publish(cp, bval_file, out_base * "_desc-preproc_dwi.bval")
+    publish(cp, preprocessed.mask, out_base * "_desc-brain_mask.nii.gz")
+    for map in dti_maps
+        parameter = lowercase(match(r"^dti_(\w+)\.nii\.gz$", basename(map)).captures[1])
+        publish(mv, map, out_base * "_model-tensor_param-$(parameter)_dwimap.nii.gz")
+    end
+
+    provenance = (
+        pipeline = (name = PIPELINE_NAME, version = PIPELINE_VERSION),
+        timestamp_utc = Dates.format(now(UTC), dateformat"yyyy-mm-ddTHH:MM:SS"),
+        inputs = [(file = relpath(file, bids_dir), sha256 = sha256_file(file))
+                  for file in (dwi_file, bval_file, bvec_file, sidecar) if isfile(file)],
+        parameters = (
+            b0_threshold = params.b0_threshold,
+            bet_fractional_intensity = params.bet_f,
+            eddy_seed = params.seed,
+            eddy_threads = params.threads,
+            phase_encoding_direction = acquisition.pe_direction,
+            phase_encoding_direction_source = acquisition.pe_direction_source,
+            total_readout_time = acquisition.readout_time,
+            total_readout_time_source = acquisition.readout_time_source,
+        ),
+        software = (
+            julia = string(VERSION),
+            ArgParse = string(pkgversion(ArgParse)),
+            JSON = string(pkgversion(JSON)),
+            fsl = fsl.version,
+            eddy_executable = fsl.eddy,
+            platform = Sys.MACHINE,
+        ),
+        commands = commands,
+        outputs = [relpath(file, output_dir) for file in outputs],
+    )
+    provenance_file = out_base * "_provenance.json"
+    write(provenance_file, JSON.json(provenance; pretty = true) * "\n")
+
+    @info "Finished $prefix: $(length(outputs)) files in $out_dir"
+    return nothing
+end
+
+
+"""
+    write_dataset_description(output_dir, fsl)
+
+Write the `dataset_description.json` that BIDS requires for a derivatives dataset.
+"""
+function write_dataset_description(output_dir, fsl)
+    description = (
+        Name = "$PIPELINE_NAME derivatives",
+        BIDSVersion = "1.9.0",
+        DatasetType = "derivative",
+        GeneratedBy = [(
+            Name = PIPELINE_NAME,
+            Version = PIPELINE_VERSION,
+            Description = "Eddy-current and motion correction (FSL eddy) followed by a diffusion tensor fit (FSL dtifit)",
+        ), (
+            Name = "FSL",
+            Version = fsl.version,
+        )],
+    )
+    write(joinpath(output_dir, "dataset_description.json"), JSON.json(description; pretty = true) * "\n")
+    return nothing
+end
+
+
+# ----------------------------------------------------------------------------
+# Command line
+# ----------------------------------------------------------------------------
+
+function parse_arguments(args)
+    settings = ArgParseSettings(
+        prog = "pipeline.jl",
+        description = "Eddy-current correction and DTI fit for BIDS diffusion MRI data (FSL eddy + dtifit).",
+        version = PIPELINE_VERSION,
+        add_version = true,
+    )
+    @add_arg_table! settings begin
+        "--bids-dir"
+            help = "path to the BIDS dataset"
+            required = true
+        "--subject"
+            help = "subject to process, with or without the sub- prefix"
+        "--all"
+            help = "process every subject in the dataset"
+            action = :store_true
+        "--output-dir"
+            help = "derivatives directory (default: <bids-dir>/derivatives/$PIPELINE_NAME)"
+        "--pe-direction"
+            help = "phase-encoding direction (i, i-, j, j-, k, k-); overrides the JSON sidecar"
+        "--readout-time"
+            help = "total readout time in seconds; overrides the JSON sidecar"
+            arg_type = Float64
+        "--b0-threshold"
+            help = "volumes with a b-value at or below this are treated as b0"
+            arg_type = Float64
+            default = 50.0
+        "--bet-f"
+            help = "bet fractional intensity threshold for the b0 brain mask (0-1, smaller = larger mask)"
+            arg_type = Float64
+            default = 0.3
+        "--seed"
+            help = "random seed passed to eddy (--initrand) so reruns are reproducible; must be positive"
+            arg_type = Int
+            default = 42
+        "--threads"
+            help = "number of CPU threads for eddy"
+            arg_type = Int
+            default = 4
+    end
+    return parse_args(args, settings)
+end
+
+
+function main(args)
+    options = parse_arguments(args)
+
+    if (options["subject"] === nothing) == !options["all"]
+        @error "Specify exactly one of --subject or --all"
+        return 2
+    end
+    if options["seed"] < 1 || options["threads"] < 1 || !(0 < options["bet-f"] < 1)
+        @error "--seed and --threads must be positive, and --bet-f must be between 0 and 1"
+        return 2
+    end
+
+    bids_dir = abspath(options["bids-dir"])
+    if !isdir(bids_dir)
+        @error "BIDS directory not found: $bids_dir"
+        return 2
+    end
+    isfile(joinpath(bids_dir, "dataset_description.json")) ||
+        @warn "No dataset_description.json in $bids_dir; this may not be a valid BIDS dataset."
+
+    output_dir = abspath(something(options["output-dir"], joinpath(bids_dir, "derivatives", PIPELINE_NAME)))
+    params = (
+        pe_direction = options["pe-direction"],
+        readout_time = options["readout-time"],
+        b0_threshold = options["b0-threshold"],
+        bet_f = options["bet-f"],
+        seed = options["seed"],
+        threads = options["threads"],
+    )
+
+    fsl = try
+        setup_fsl()
+    catch err
+        @error sprint(showerror, err)
+        return 2
+    end
+
+    subjects = options["all"] ? get_subjects(bids_dir) : [replace(options["subject"], r"^sub-" => "")]
+    if isempty(subjects)
+        @error "No sub-* directories found in $bids_dir"
+        return 2
+    end
+
+    @info "$PIPELINE_NAME $PIPELINE_VERSION | FSL $(fsl.version) | Julia $VERSION"
+    @info "Input: $bids_dir"
+    @info "Output: $output_dir"
+    @info "Subjects ($(length(subjects))): $(join(subjects, ", "))"
+
+    mkpath(output_dir)
+    write_dataset_description(output_dir, fsl)
+
+    failed = String[]
+    for subject in subjects
+        try
+            for dwi_file in find_dwi_runs(bids_dir, subject)
+                process_run(dwi_file, bids_dir, output_dir, params, fsl)
+            end
+        catch err
+            @error "Failed to process sub-$subject" exception = (err, catch_backtrace())
+            push!(failed, subject)
+        end
+    end
+
+    if !isempty(failed)
+        @error "$(length(failed)) of $(length(subjects)) subject(s) failed: $(join(failed, ", "))"
+        return 1
+    end
+    @info "All processing complete."
+    return 0
+end
+
+
+if abspath(PROGRAM_FILE) == @__FILE__
+    exit(main(ARGS))
+end

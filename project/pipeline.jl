@@ -46,7 +46,7 @@ Output (BIDS derivatives, default <bids-dir>/derivatives/dwi_pipeline):
     work/sub-01/                                         intermediates, eddy QC text files, commands.log
 
 Usage:
-    # One-time setup: install the exact package versions recorded in Manifest.toml
+    # One-time setup: install the package versions fixed in Project.toml
     julia --project=. -e 'using Pkg; Pkg.instantiate()'
 
     # Single subject
@@ -68,7 +68,7 @@ Acquisition parameters:
     the warning if you see it.
 
 Requirements:
-    - Julia 1.10+ (developed with 1.13.4); packages pinned in Manifest.toml
+    - Julia (developed with 1.13.4); ArgParse and JSON at the versions fixed in Project.toml
     - FSL 6.0.6+ (developed with 6.0.7.22) with FSLDIR set
 
 Author: Tom Stone
@@ -123,10 +123,28 @@ function setup_fsl()
     eddy_index = findfirst(name -> Sys.which(name) !== nothing, EDDY_CANDIDATES)
     eddy_index === nothing && error("No eddy executable found (looked for $(join(EDDY_CANDIDATES, ", ")))")
 
-    version_file = joinpath(fsldir, "etc", "fslversion")
-    version = isfile(version_file) ? strip(read(version_file, String)) : "unknown"
+    return (dir = fsldir, version = fsl_version(fsldir), eddy = EDDY_CANDIDATES[eddy_index])
+end
 
-    return (dir = fsldir, version = String(version), eddy = EDDY_CANDIDATES[eddy_index])
+
+"""
+    fsl_version(fsldir) -> String
+
+The FSL release number of a full installation. A minimal installation (as in
+the Docker image) has no release number, so the versions of the conda packages
+that provide the tools are reported instead.
+"""
+function fsl_version(fsldir)
+    version_file = joinpath(fsldir, "etc", "fslversion")
+    isfile(version_file) && return String(strip(read(version_file, String)))
+
+    conda_meta = joinpath(fsldir, "conda-meta")
+    packages = String[]
+    for name in (isdir(conda_meta) ? sort(readdir(conda_meta)) : String[])
+        found = match(r"^(fsl-(?:avwutils|bet2|eddy|fdt))-([^-]+)-[^-]+\.json$", name)
+        found !== nothing && push!(packages, "$(found.captures[1]) $(found.captures[2])")
+    end
+    return isempty(packages) ? "unknown" : join(packages, ", ")
 end
 
 

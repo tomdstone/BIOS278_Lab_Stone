@@ -1,9 +1,9 @@
 # Container for the BIDS diffusion pipeline (pipeline.jl): FSL eddy + dtifit, driven by Julia.
 #
 # Build (from this directory). In this example, the image gets two tags: 
-# 0.2.0 names this exact version, and latest lets the commands below 
+# 0.3.0 names this exact version, and latest lets the commands below 
 # leave the tag off:
-#     docker build -t dwi-pipeline:0.2.0 -t dwi-pipeline:latest .
+#     docker build -t dwi-pipeline:0.3.0 -t dwi-pipeline:latest .
 #
 # Run. With no arguments the container prints the pipeline's help:
 #     docker run --rm dwi-pipeline
@@ -44,7 +44,7 @@ RUN micromamba create --yes --prefix /opt/fsl \
 FROM julia:1.13.4-bookworm
 
 LABEL org.opencontainers.image.title="dwi-pipeline" \
-      org.opencontainers.image.version="0.2.0" \
+      org.opencontainers.image.version="0.3.0" \
       org.opencontainers.image.description="Eddy-current correction (FSL eddy) and DTI fit (FSL dtifit) for BIDS diffusion MRI data" \
       org.opencontainers.image.authors="Tom Stone"
 

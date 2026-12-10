@@ -1,0 +1,100 @@
+# Apptainer (Singularity) definition for the BIDS diffusion pipeline (pipeline.jl):
+# FSL eddy + dtifit, driven by Julia. It builds the same software as the
+# Dockerfile next to it; keep the versions in the two files in step.
+#
+# Build (from this directory):
+#     apptainer build dwi-pipeline_0.3.0.sif Apptainer.def
+#
+# Run. With no arguments the container prints the pipeline's help:
+#     apptainer run dwi-pipeline_0.3.0.sif
+#
+# Process a subject. Bind the BIDS dataset at /data and a folder for results at
+# /out; the pipeline looks in those two places, so no path options are needed:
+#     apptainer run --cleanenv \
+#         --bind /path/to/bids:/data:ro --bind /path/to/derivatives:/out \
+#         dwi-pipeline_0.3.0.sif --subject 01
+#
+# If nothing is bound at /out, results go into the dataset itself, under
+# derivatives/dwi_pipeline; the dataset must then be bound writable (no :ro).
+
+# ---------------------------------------------------------------------------
+# Stage 1: the four FSL packages the pipeline uses, at the versions it was
+# developed with (the same as in a desktop FSL 6.0.7.22). A full FSL install is
+# several times larger and not needed.
+# ---------------------------------------------------------------------------
+Bootstrap: docker
+From: mambaorg/micromamba:2.8.1-debian12-slim
+Stage: fsl
+
+%post
+    micromamba create --yes --prefix /opt/fsl \
+        --channel https://fsl.fmrib.ox.ac.uk/fsldownloads/fslconda/public/ \
+        --channel conda-forge \
+        fsl-avwutils=2209.6 \
+        fsl-bet2=2111.9 \
+        fsl-eddy=2602.0 \
+        fsl-fdt=2603.0
+    micromamba clean --all --yes
+
+# ---------------------------------------------------------------------------
+# Stage 2: Julia, the pinned Julia packages, and the pipeline script.
+# ---------------------------------------------------------------------------
+Bootstrap: docker
+From: julia:1.13.4-bookworm
+Stage: final
+
+# Only the installed FSL tools are taken from stage 1; the installer is left behind.
+%files from fsl
+    /opt/fsl /opt/fsl
+
+# Manifest.toml fixes the exact version of every Julia package, including
+# indirect ones, so every build installs the same set.
+%files
+    Project.toml /opt/pipeline/Project.toml
+    Manifest.toml /opt/pipeline/Manifest.toml
+    pipeline.jl /opt/pipeline/pipeline.jl
+
+# The trailing colon in JULIA_DEPOT_PATH keeps Julia's built-in depots on the path.
+# The DWI_PIPELINE_* variables are the pipeline's defaults for --bids-dir and
+# --output-dir. DWI_PIPELINE_IMAGE tells the pipeline it is in this container,
+# so its help message ends with how to bind data; the value is the image name
+# shown there, and its .sif ending selects the Apptainer wording.
+%environment
+    export FSLDIR=/opt/fsl
+    export FSLOUTPUTTYPE=NIFTI_GZ
+    export PATH=/opt/fsl/bin:$PATH
+    export JULIA_PROJECT=/opt/pipeline
+    export JULIA_DEPOT_PATH=/opt/julia-depot:
+    export DWI_PIPELINE_BIDS_DIR=/data
+    export DWI_PIPELINE_OUTPUT_DIR=/out
+    export DWI_PIPELINE_IMAGE=dwi-pipeline_0.3.0.sif
+
+# /data is created as a place to bind the dataset. /out is deliberately not
+# created: it exists only when a folder is bound there, which is how the
+# pipeline knows to use it.
+%post
+    export JULIA_PROJECT=/opt/pipeline
+    export JULIA_DEPOT_PATH=/opt/julia-depot:
+    julia -e 'using Pkg; Pkg.instantiate(); Pkg.precompile()'
+    chmod -R a+rX /opt/julia-depot /opt/pipeline
+    mkdir -p /data
+
+# Apptainer runs the container as you, so results belong to you without any
+# further step.
+%runscript
+    if [ "$#" -eq 0 ]; then
+        set -- --help
+    fi
+    exec julia /opt/pipeline/pipeline.jl "$@"
+
+%labels
+    Title dwi-pipeline
+    Version 0.3.0
+    Description Eddy-current correction (FSL eddy) and DTI fit (FSL dtifit) for BIDS diffusion MRI data
+    Author Tom Stone
+
+%help
+    Eddy-current correction (FSL eddy) and DTI fit (FSL dtifit) for BIDS
+    diffusion MRI data. Run the container with no arguments for the options:
+
+        apptainer run dwi-pipeline_0.3.0.sif

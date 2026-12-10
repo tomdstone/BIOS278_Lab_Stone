@@ -11,17 +11,19 @@ A reproducible pipeline for diffusion-weighted images in a
 
 The pipeline is one Julia script, [pipeline.jl](pipeline.jl), that calls the FSL
 tools and records what it ran. A [Dockerfile](Dockerfile) packages the script
-with fixed versions of Julia, the Julia packages and FSL.
+with fixed versions of Julia, the Julia packages and FSL; an
+[Apptainer definition](Apptainer.def) does the same for clusters, where Docker
+is usually not available.
 
 ## Run with Docker
 
 Build the image from this folder:
 
 ```bash
-docker build -t dwi-pipeline:0.2.0 -t dwi-pipeline:latest .
+docker build -t dwi-pipeline:0.3.0 -t dwi-pipeline:latest .
 ```
 
-This gives the image two tags. `dwi-pipeline:0.2.0` names this exact version;
+This gives the image two tags. `dwi-pipeline:0.3.0` names this exact version;
 `dwi-pipeline:latest` lets you leave the tag off (`docker run --rm dwi-pipeline`)
 and moves to whatever you build next. Use the version tag in anything you
 record or share.
@@ -68,7 +70,45 @@ docker run --rm -v /path/to/bids:/data dwi-pipeline --subject 01
 The image is about 2.4 GB. To build for an Intel/AMD (x86-64) machine from an
 Apple Silicon Mac, add `--platform linux/amd64` to the build command.
 
-## Run without Docker
+## Run with Apptainer
+
+On a cluster, build the image from this folder with
+[Apptainer.def](Apptainer.def). It installs the same software as the Dockerfile
+and needs no Docker:
+
+```bash
+apptainer build dwi-pipeline_0.3.0.sif Apptainer.def
+```
+
+The result is one file, about 500 MB, that you can copy anywhere. With no
+arguments it prints the pipeline's help:
+
+```bash
+apptainer run dwi-pipeline_0.3.0.sif
+```
+
+To process a subject, bind the BIDS dataset at `/data` and a folder for the
+results at `/out`:
+
+```bash
+apptainer run --cleanenv \
+    --bind /path/to/bids:/data:ro \
+    --bind /path/to/derivatives:/out \
+    dwi-pipeline_0.3.0.sif --subject 01
+```
+
+- The pipeline options are the same as with Docker, and so is the rule for
+  `/out`: with nothing bound there, results go into the dataset under
+  `derivatives/dwi_pipeline`.
+- `--cleanenv` keeps settings from your cluster session, such as a loaded FSL
+  module, out of the container.
+- Apptainer runs the container as you, so results belong to you.
+- Folders the container can already see, such as your home folder, can be given
+  directly with `--bids-dir` and `--output-dir` instead of binding them.
+- On systems that still call it Singularity, replace `apptainer` with
+  `singularity`.
+
+## Run without a container
 
 Requirements:
 
@@ -177,9 +217,10 @@ What is fixed:
 
 - **Julia packages** – [Manifest.toml](Manifest.toml) records the exact version
   of every package, including indirect ones.
-- **FSL** – the Dockerfile installs four FSL packages at fixed versions
-  (`fsl-avwutils` 2209.6, `fsl-bet2` 2111.9, `fsl-eddy` 2602.0, `fsl-fdt` 2603.0).
-- **Julia** – the image is built on `julia:1.13.4-bookworm`.
+- **FSL** – the Dockerfile and the Apptainer definition install four FSL
+  packages at fixed versions (`fsl-avwutils` 2209.6, `fsl-bet2` 2111.9,
+  `fsl-eddy` 2602.0, `fsl-fdt` 2603.0).
+- **Julia** – both images are built on `julia:1.13.4-bookworm`.
 - **Eddy's random seed** – `--seed`, 42 by default.
 
 What to expect, measured on a small test dataset (22 volumes of the Stanford
@@ -190,6 +231,8 @@ HARDI data, downsampled to 4 mm):
   differed by about 0.001 in signal (mean signal about 200) and by up to 0.001
   in FA. This includes `--threads auto` on any machine with more than one CPU.
   The thread count is recorded in `*_desc-preproc_dwi.json`.
+- **Docker image versus Apptainer image, 1 thread:** bit-for-bit identical on
+  the same machine.
 - **Container versus FSL installed on macOS:** results are close but not
   identical. FA differed by 0.002 on average inside the brain mask; the masks
   were identical. Use the container when results must match across machines.
@@ -203,6 +246,6 @@ HARDI data, downsampled to 4 mm):
 
 ## Author
 
-Tom Stone – BIOS 278, Fall 2026. Pipeline version 0.2.0.
+Tom Stone – BIOS 278, Fall 2026. Pipeline version 0.3.0.
 
 Built with Claude Code

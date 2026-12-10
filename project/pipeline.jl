@@ -85,7 +85,7 @@ Requirements:
     - FSL 6.0.6+ (developed with 6.0.7.22) with FSLDIR set
 
 Author: Tom Stone
-Version: 0.2.0
+Version: 0.3.0
 =#
 
 using ArgParse
@@ -94,7 +94,7 @@ using JSON
 using SHA
 
 const PIPELINE_NAME = "dwi_pipeline"
-const PIPELINE_VERSION = "0.2.0"
+const PIPELINE_VERSION = "0.3.0"
 
 # BIDS PhaseEncodingDirection -> unit vector written to eddy's --acqp file
 const PE_VECTORS = Dict(
@@ -613,21 +613,23 @@ end
     container_help() -> String
 
 Text added to the end of the help message when the pipeline runs inside its
-container: how to mount a dataset and a results folder. Empty otherwise.
+container: how to mount a dataset and a results folder. Empty otherwise. An
+image name ending in `.sif` gives the Apptainer command, anything else Docker's.
 """
 function container_help()
     image = get(ENV, IMAGE_VARIABLE, "")
     data = get(ENV, BIDS_DIR_VARIABLE, "")
     out = get(ENV, OUTPUT_DIR_VARIABLE, "")
     any(isempty, (image, data, out)) && return ""
+    launcher, mount = endswith(image, ".sif") ? ("apptainer run --cleanenv", "--bind") : ("docker run --rm", "-v")
     return """
         running in the container:
-          The container cannot see your files until you mount them. Mount your
+          The pipeline looks for your data inside the container. Mount your
           BIDS dataset at $data and a folder for the results at $out:
 
-              docker run --rm \\
-                  -v /path/to/bids:$data:ro \\
-                  -v /path/to/derivatives:$out \\
+              $launcher \\
+                  $mount /path/to/bids:$data:ro \\
+                  $mount /path/to/derivatives:$out \\
                   $image --subject 01
 
           Without a folder at $out, results go into the dataset itself, under

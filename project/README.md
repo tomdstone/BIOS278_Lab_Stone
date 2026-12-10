@@ -18,13 +18,20 @@ with fixed versions of Julia, the Julia packages and FSL.
 Build the image from this folder:
 
 ```bash
-docker build -t dwi-pipeline:0.1.0 .
+docker build -t dwi-pipeline:0.2.0 -t dwi-pipeline:latest .
 ```
+
+This gives the image two tags. `dwi-pipeline:0.2.0` names this exact version;
+`dwi-pipeline:latest` lets you leave the tag off (`docker run --rm dwi-pipeline`)
+and moves to whatever you build next. Use the version tag in anything you
+record or share.
+
+The commands below leave the tag off, so they run `dwi-pipeline:latest`.
 
 With no arguments the container prints the pipeline's help (note that `docker run --rm` exists to make sure the container is removed when it exits):
 
 ```bash
-docker run --rm dwi-pipeline:0.1.0
+docker run --rm dwi-pipeline
 ```
 
 To process a subject, mount the BIDS dataset at `/data` and a folder for the
@@ -35,7 +42,7 @@ are needed:
 docker run --rm \
     -v /path/to/bids:/data:ro \
     -v /path/to/derivatives:/out \
-    dwi-pipeline:0.1.0 --subject 01
+    dwi-pipeline --subject 01
 ```
 
 - Results get the user and group of the results folder, not root. The container
@@ -50,9 +57,13 @@ docker run --rm \
 - Add `--threads auto` to run eddy on every CPU the container may use. This is
   faster, but reruns are then no longer bit-for-bit identical (see
   [Reproducibility](#reproducibility)).
-- If nothing is mounted at `/out`, results go into the dataset itself, under
-  `derivatives/dwi_pipeline`. Mount the dataset without `:ro` in that case.
 - `--bids-dir` and `--output-dir` still work if you mount the folders elsewhere.
+- If nothing is mounted at `/out`, results go into the dataset itself, under
+  `derivatives/dwi_pipeline`. Mount the dataset without `:ro` in that case, like below.
+
+```bash
+docker run --rm -v /path/to/bids:/data dwi-pipeline --subject 01
+```
 
 The image is about 2.4 GB. To build for an Intel/AMD (x86-64) machine from an
 Apple Silicon Mac, add `--platform linux/amd64` to the build command.
@@ -194,6 +205,6 @@ HARDI data, downsampled to 4 mm):
 
 ## Author
 
-Tom Stone – BIOS 278, Fall 2026. Pipeline version 0.1.0.
+Tom Stone – BIOS 278, Fall 2026. Pipeline version 0.2.0.
 
 Built with Claude Code

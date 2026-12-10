@@ -1,17 +1,19 @@
 # Container for the BIDS diffusion pipeline (pipeline.jl): FSL eddy + dtifit, driven by Julia.
 #
-# Build (from this directory):
-#     docker build -t dwi-pipeline:0.1.0 .
+# Build (from this directory). In this example, the image gets two tags: 
+# 0.2.0 names this exact version, and latest lets the commands below 
+# leave the tag off:
+#     docker build -t dwi-pipeline:0.2.0 -t dwi-pipeline:latest .
 #
 # Run. With no arguments the container prints the pipeline's help:
-#     docker run --rm dwi-pipeline:0.1.0
+#     docker run --rm dwi-pipeline
 #
 # Process a subject. Mount the BIDS dataset at /data and a folder for results at
 # /out; the pipeline looks in those two places, so no path options are needed.
 # Results get the user and group of the results folder, not root (see below):
 #     docker run --rm \
 #         -v /path/to/bids:/data:ro -v /path/to/derivatives:/out \
-#         dwi-pipeline:0.1.0 --subject 01
+#         dwi-pipeline --subject 01
 #
 # If nothing is mounted at /out, results go into the dataset itself, under
 # derivatives/dwi_pipeline; the dataset must then be mounted writable (no :ro).
@@ -42,7 +44,7 @@ RUN micromamba create --yes --prefix /opt/fsl \
 FROM julia:1.13.4-bookworm
 
 LABEL org.opencontainers.image.title="dwi-pipeline" \
-      org.opencontainers.image.version="0.1.0" \
+      org.opencontainers.image.version="0.2.0" \
       org.opencontainers.image.description="Eddy-current correction (FSL eddy) and DTI fit (FSL dtifit) for BIDS diffusion MRI data" \
       org.opencontainers.image.authors="Tom Stone"
 
@@ -62,9 +64,8 @@ ENV FSLDIR=/opt/fsl \
 
 WORKDIR /opt/pipeline
 
-# Packages first, so editing the script does not reinstall them. Manifest.toml
-# fixes the exact version of every Julia package, including indirect ones, so
-# every build installs the same set.
+# Manifest.toml fixes the exact version of every Julia package, including indirect 
+# ones, so every build installs the same set.
 #
 # LD_LIBRARY_PATH applies to this one command only. It is needed when an x86-64
 # image is built under emulation on Apple Silicon, where Julia's bundled zstd

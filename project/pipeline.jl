@@ -91,7 +91,7 @@ Requirements:
     - FSL 6.0.6+ (developed with 6.0.7.22) with FSLDIR set
 
 Author: Tom Stone
-Version: 0.1.0
+Version: 0.2.0
 =#
 
 using ArgParse
@@ -100,7 +100,7 @@ using JSON
 using SHA
 
 const PIPELINE_NAME = "dwi_pipeline"
-const PIPELINE_VERSION = "0.1.0"
+const PIPELINE_VERSION = "0.2.0"
 
 # BIDS PhaseEncodingDirection -> unit vector written to eddy's --acqp file
 const PE_VECTORS = Dict(

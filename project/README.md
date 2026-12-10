@@ -123,7 +123,6 @@ Written as BIDS derivatives to `--output-dir` (default
 | `--all` | | Process every subject |
 | `--session` | all | Sessions to process, with or without the `ses-` prefix and zero padding, e.g. `--session 1 2` |
 | `--output-dir` | `<bids-dir>/derivatives/dwi_pipeline`; `/out` in the container if mounted | Where to write results |
-| `--skip-preprocessing` | off | Do not run eddy; fit the tensor to the uncorrected data |
 | `--pe-direction` | from sidecar | Phase-encoding direction: `i`, `i-`, `j`, `j-`, `k` or `k-` |
 | `--readout-time` | from sidecar | Total readout time in seconds |
 | `--b0-threshold` | 50 | Volumes with a b-value at or below this count as b0 |
@@ -160,7 +159,6 @@ made from the same input files (by checksum), the same settings and the same FSL
 and pipeline versions. Anything else runs eddy again.
 
 - To force a rerun, delete `*_desc-preproc_dwi.json`.
-- `--skip-preprocessing` leaves eddy out and does not touch existing corrected data.
 - The brain mask is always remade; it takes seconds.
 
 ## Acquisition parameters

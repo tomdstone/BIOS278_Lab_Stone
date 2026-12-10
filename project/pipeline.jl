@@ -8,14 +8,11 @@ Takes diffusion-weighted images from a BIDS dataset and runs two stages with FSL
   2. Processing     - diffusion tensor fit (dtifit) on the corrected data,
                       producing FA, MD, eigenvalue and eigenvector maps.
 
-The eddy step is slow (minutes to hours) and is not always repeated:
-
-  - It is reused when the output directory already holds corrected data made
-    from the same input files (by checksum), the same settings and the same FSL
-    and pipeline versions, as listed in *_desc-preproc_dwi.json. Anything else
-    runs eddy again. To force a rerun, delete that JSON file.
-  - --skip-preprocessing leaves eddy out entirely and fits the tensor to the
-    uncorrected data. Existing corrected data is left untouched.
+The eddy step is slow (minutes to hours) and is not repeated needlessly. It is
+reused when the output directory already holds corrected data made from the same
+input files (by checksum), the same settings and the same FSL and pipeline
+versions, as listed in *_desc-preproc_dwi.json. Anything else runs eddy again.
+To force a rerun, delete that JSON file.
 
 The brain mask is always remade; it takes seconds and the tensor fit needs it.
 
@@ -61,9 +58,6 @@ Usage:
     # Only sessions 01 and 02 of one subject (default: every session). Subject and
     # session numbers match whatever their zero padding, so 1 finds sub-01.
     julia --project=. pipeline.jl --bids-dir /path/to/dataset --subject 1 --session 1 2
-
-    # Tensor fit only, on the uncorrected data
-    julia --project=. pipeline.jl --bids-dir /path/to/dataset --subject 01 --skip-preprocessing
 
 Default paths:
     --bids-dir defaults to the environment variable DWI_PIPELINE_BIDS_DIR. When
@@ -432,8 +426,8 @@ end
 """
     process_run(dwi_file, bids_dir, output_dir, params, fsl)
 
-Process one DWI image: brain mask, eddy correction (run, reused from an earlier
-run, or skipped), then the tensor fit. Writes BIDS-derivative outputs plus a
+Process one DWI image: brain mask, eddy correction (run, or reused from an
+earlier run), then the tensor fit. Writes BIDS-derivative outputs plus a
 provenance record.
 """
 function process_run(dwi_file, bids_dir, output_dir, params, fsl)
@@ -471,58 +465,51 @@ function process_run(dwi_file, bids_dir, output_dir, params, fsl)
     preproc_bval = out_base * "_desc-preproc_dwi.bval"
     preproc_record = out_base * "_desc-preproc_dwi.json"
 
-    if params.skip_preprocessing
-        @info "Eddy correction skipped (--skip-preprocessing); the tensor is fitted to the uncorrected data"
-        preprocessing = "skipped"
-        fit_dwi, fit_bvec = dwi_file, bvec_file
+    acquisition = acquisition_parameters(sidecar, params.pe_direction, params.readout_time)
+    @info "Phase encoding $(acquisition.pe_direction), readout $(acquisition.readout_time) s"
+
+    # Everything that determines eddy's output. The thread count is left
+    # out: it is a resource setting, recorded below but not compared.
+    basis = (
+        pipeline_version = PIPELINE_VERSION,
+        fsl_version = fsl.version,
+        inputs = inputs,
+        b0_threshold = params.b0_threshold,
+        bet_fractional_intensity = params.bet_f,
+        eddy_seed = params.seed,
+        phase_encoding_direction = acquisition.pe_direction,
+        total_readout_time = acquisition.readout_time,
+    )
+
+    if preprocessing_is_current(preproc_record, basis, (preproc_dwi, preproc_bvec, preproc_bval))
+        @info "Eddy correction already done with the same inputs and settings; reusing $(basename(preproc_dwi))"
+        preprocessing = "reused"
     else
-        acquisition = acquisition_parameters(sidecar, params.pe_direction, params.readout_time)
-        @info "Phase encoding $(acquisition.pe_direction), readout $(acquisition.readout_time) s"
+        isfile(preproc_record) &&
+            @info "Existing preprocessed data does not match the current inputs or settings; running eddy again"
+        @info "Running eddy-current and motion correction (the slow step)"
+        corrected = correct_eddy(dwi_file, bval_file, bvec_file, mask, n_volumes, acquisition, params, fsl,
+                                 work_dir, log_file, commands)
+        publish(mv, corrected.dwi, preproc_dwi)
+        publish(cp, corrected.bvec, preproc_bvec)
+        publish(cp, bval_file, preproc_bval)
 
-        # Everything that determines eddy's output. The thread count is left
-        # out: it is a resource setting, recorded below but not compared.
-        basis = (
-            pipeline_version = PIPELINE_VERSION,
-            fsl_version = fsl.version,
-            inputs = inputs,
-            b0_threshold = params.b0_threshold,
-            bet_fractional_intensity = params.bet_f,
-            eddy_seed = params.seed,
-            phase_encoding_direction = acquisition.pe_direction,
-            total_readout_time = acquisition.readout_time,
+        # Written last, so an interrupted run never leaves a record that looks reusable.
+        record = (; basis...,
+            phase_encoding_direction_source = acquisition.pe_direction_source,
+            total_readout_time_source = acquisition.readout_time_source,
+            eddy_threads = params.threads,
+            eddy_executable = fsl.eddy,
+            timestamp_utc = timestamp(),
+            commands = copy(commands),
         )
-
-        if preprocessing_is_current(preproc_record, basis, (preproc_dwi, preproc_bvec, preproc_bval))
-            @info "Eddy correction already done with the same inputs and settings; reusing $(basename(preproc_dwi))"
-            preprocessing = "reused"
-        else
-            isfile(preproc_record) &&
-                @info "Existing preprocessed data does not match the current inputs or settings; running eddy again"
-            @info "Running eddy-current and motion correction (the slow step)"
-            corrected = correct_eddy(dwi_file, bval_file, bvec_file, mask, n_volumes, acquisition, params, fsl,
-                                     work_dir, log_file, commands)
-            publish(mv, corrected.dwi, preproc_dwi)
-            publish(cp, corrected.bvec, preproc_bvec)
-            publish(cp, bval_file, preproc_bval)
-
-            # Written last, so an interrupted run never leaves a record that looks reusable.
-            record = (; basis...,
-                phase_encoding_direction_source = acquisition.pe_direction_source,
-                total_readout_time_source = acquisition.readout_time_source,
-                eddy_threads = params.threads,
-                eddy_executable = fsl.eddy,
-                timestamp_utc = timestamp(),
-                commands = copy(commands),
-            )
-            write(preproc_record, JSON.json(record; pretty = true) * "\n")
-            push!(outputs, preproc_record)
-            preprocessing = "run"
-        end
-        fit_dwi, fit_bvec = preproc_dwi, preproc_bvec
+        write(preproc_record, JSON.json(record; pretty = true) * "\n")
+        push!(outputs, preproc_record)
+        preprocessing = "run"
     end
 
     @info "Stage 2/2: diffusion tensor fit"
-    for map in fit_dti(fit_dwi, bval_file, fit_bvec, mask, work_dir, log_file, commands)
+    for map in fit_dti(preproc_dwi, bval_file, preproc_bvec, mask, work_dir, log_file, commands)
         parameter = lowercase(match(r"^dti_(\w+)\.nii\.gz$", basename(map)).captures[1])
         publish(mv, map, out_base * "_model-tensor_param-$(parameter)_dwimap.nii.gz")
     end
@@ -533,7 +520,7 @@ function process_run(dwi_file, bids_dir, output_dir, params, fsl)
         inputs = inputs,
         preprocessing = (
             status = preprocessing,
-            record = preprocessing == "skipped" ? nothing : relpath(preproc_record, output_dir),
+            record = relpath(preproc_record, output_dir),
         ),
         parameters = (
             b0_threshold = params.b0_threshold,
@@ -682,9 +669,6 @@ function parse_arguments(args)
             nargs = '+'
         "--output-dir"
             help = output_dir_help
-        "--skip-preprocessing"
-            help = "do not run eddy; fit the tensor to the uncorrected data"
-            action = :store_true
         "--pe-direction"
             help = "phase-encoding direction (i, i-, j, j-, k, k-); overrides the JSON sidecar"
         "--readout-time"
@@ -770,7 +754,6 @@ function main(args)
         joinpath(bids_dir, "derivatives", PIPELINE_NAME))
     match_output_owner(output_dir)
     params = (
-        skip_preprocessing = options["skip-preprocessing"],
         pe_direction = options["pe-direction"],
         readout_time = options["readout-time"],
         b0_threshold = options["b0-threshold"],
@@ -812,8 +795,7 @@ function main(args)
     @info "Output: $output_dir"
     @info "Subjects ($(length(subjects))): $(join(subjects, ", "))"
     @info "Sessions: $(sessions === nothing ? "all" : join(sessions, ", "))"
-    params.skip_preprocessing ||
-        @info "Eddy threads: $threads$(options["threads"] == "auto" ? " (auto)" : "")"
+    @info "Eddy threads: $threads$(options["threads"] == "auto" ? " (auto)" : "")"
 
     try
         mkpath(output_dir)

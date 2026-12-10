@@ -54,13 +54,16 @@ COPY --from=fsl /opt/fsl /opt/fsl
 # The DWI_PIPELINE_* variables are the pipeline's defaults for --bids-dir and
 # --output-dir. /out is deliberately not created in the image: it exists only
 # when the user mounts a folder there, which is how the pipeline knows to use it.
+# DWI_PIPELINE_IMAGE tells the pipeline it is in this container, so its help
+# message ends with how to mount data; the value is the image name shown there.
 ENV FSLDIR=/opt/fsl \
     FSLOUTPUTTYPE=NIFTI_GZ \
     PATH=/opt/fsl/bin:$PATH \
     JULIA_PROJECT=/opt/pipeline \
     JULIA_DEPOT_PATH=/opt/julia-depot: \
     DWI_PIPELINE_BIDS_DIR=/data \
-    DWI_PIPELINE_OUTPUT_DIR=/out
+    DWI_PIPELINE_OUTPUT_DIR=/out \
+    DWI_PIPELINE_IMAGE=dwi-pipeline
 
 WORKDIR /opt/pipeline
 

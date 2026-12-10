@@ -118,6 +118,10 @@ const FALLBACK_READOUT_TIME = 0.05    # seconds; placeholder suggested in the FS
 const BIDS_DIR_VARIABLE = "DWI_PIPELINE_BIDS_DIR"
 const OUTPUT_DIR_VARIABLE = "DWI_PIPELINE_OUTPUT_DIR"
 
+# Set by the container to its own image name. When present, the help message
+# ends with instructions for mounting data into the container.
+const IMAGE_VARIABLE = "DWI_PIPELINE_IMAGE"
+
 const FSL_TOOLS = ["fslval", "fslroi", "bet", "dtifit"]
 const EDDY_CANDIDATES = ["eddy", "eddy_cpu"]
 
@@ -618,6 +622,33 @@ end
 # Command line
 # ----------------------------------------------------------------------------
 
+"""
+    container_help() -> String
+
+Text added to the end of the help message when the pipeline runs inside its
+container: how to mount a dataset and a results folder. Empty otherwise.
+"""
+function container_help()
+    image = get(ENV, IMAGE_VARIABLE, "")
+    data = get(ENV, BIDS_DIR_VARIABLE, "")
+    out = get(ENV, OUTPUT_DIR_VARIABLE, "")
+    any(isempty, (image, data, out)) && return ""
+    return """
+        running in the container:
+          The container cannot see your files until you mount them. Mount your
+          BIDS dataset at $data and a folder for the results at $out:
+
+              docker run --rm \\
+                  -v /path/to/bids:$data:ro \\
+                  -v /path/to/derivatives:$out \\
+                  $image --subject 01
+
+          Without a folder at $out, results go into the dataset itself, under
+          derivatives/$PIPELINE_NAME; mount the dataset without ":ro" then.
+        """
+end
+
+
 function parse_arguments(args)
     default_bids_dir = get(ENV, BIDS_DIR_VARIABLE, nothing)
     default_output_dir = get(ENV, OUTPUT_DIR_VARIABLE, nothing)
@@ -632,6 +663,8 @@ function parse_arguments(args)
     settings = ArgParseSettings(
         prog = "pipeline.jl",
         description = "Eddy-current correction and DTI fit for BIDS diffusion MRI data (FSL eddy + dtifit).",
+        epilog = container_help(),
+        preformatted_epilog = true,
         version = PIPELINE_VERSION,
         add_version = true,
     )

@@ -21,7 +21,7 @@ Build the image from this folder:
 docker build -t dwi-pipeline:0.1.0 .
 ```
 
-With no arguments the container prints the pipeline's help:
+With no arguments the container prints the pipeline's help (note that `docker run --rm` exists to make sure the container is removed when it exits):
 
 ```bash
 docker run --rm dwi-pipeline:0.1.0
@@ -44,6 +44,12 @@ docker run --rm \
   but still works.
 - `:ro` mounts the dataset read-only, so the pipeline cannot change it.
 - Use `--all` in place of `--subject 01` to process every subject.
+- Every session is processed unless you name some, e.g. `--session 01 02`.
+- Subject and session numbers match whatever their zero padding: `--subject 1`
+  finds `sub-01`.
+- Add `--threads auto` to run eddy on every CPU the container may use. This is
+  faster, but reruns are then no longer bit-for-bit identical (see
+  [Reproducibility](#reproducibility)).
 - If nothing is mounted at `/out`, results go into the dataset itself, under
   `derivatives/dwi_pipeline`. Mount the dataset without `:ro` in that case.
 - `--bids-dir` and `--output-dir` still work if you mount the folders elsewhere.
@@ -102,8 +108,9 @@ Written as BIDS derivatives to `--output-dir` (default
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `--bids-dir` | required; `/data` in the container | Path to the BIDS dataset |
-| `--subject` | | Subject to process, with or without the `sub-` prefix |
+| `--subject` | | Subject to process, with or without the `sub-` prefix and zero padding |
 | `--all` | | Process every subject |
+| `--session` | all | Sessions to process, with or without the `ses-` prefix and zero padding, e.g. `--session 1 2` |
 | `--output-dir` | `<bids-dir>/derivatives/dwi_pipeline`; `/out` in the container if mounted | Where to write results |
 | `--skip-preprocessing` | off | Do not run eddy; fit the tensor to the uncorrected data |
 | `--pe-direction` | from sidecar | Phase-encoding direction: `i`, `i-`, `j`, `j-`, `k` or `k-` |
@@ -111,7 +118,19 @@ Written as BIDS derivatives to `--output-dir` (default
 | `--b0-threshold` | 50 | Volumes with a b-value at or below this count as b0 |
 | `--bet-f` | 0.3 | `bet` fractional intensity threshold (smaller gives a larger mask) |
 | `--seed` | 42 | Random seed passed to eddy |
-| `--threads` | 1 | CPU threads for eddy |
+| `--threads` | 1 | CPU threads for eddy: a number, or `auto` for every CPU available |
+
+Subject and session numbers match whatever their zero padding, so `1`, `01` and
+`001` all find `sub-01`. An exact match wins; if a number fits several labels
+and none exactly (both `sub-1` and `sub-01` exist and you ask for `001`), the
+pipeline stops and asks you to be exact. Labels that are not numbers must match
+exactly.
+
+If a subject lacks a session you named, that subject is reported as failed and
+the others are still processed.
+
+`--threads auto` counts the CPUs the pipeline is allowed to use, so it respects
+limits set by a job scheduler or by Docker (`--cpus`, `--cpuset-cpus`).
 
 The container's defaults come from two environment variables set in the
 Dockerfile, `DWI_PIPELINE_BIDS_DIR=/data` and `DWI_PIPELINE_OUTPUT_DIR=/out`.
@@ -160,7 +179,8 @@ HARDI data, downsampled to 4 mm):
 - **Same machine or same image, 1 thread:** reruns are bit-for-bit identical.
 - **More than 1 thread:** eddy is faster but not exactly repeatable. Two runs
   differed by about 0.001 in signal (mean signal about 200) and by up to 0.001
-  in FA. The thread count is recorded in `*_desc-preproc_dwi.json`.
+  in FA. This includes `--threads auto` on any machine with more than one CPU.
+  The thread count is recorded in `*_desc-preproc_dwi.json`.
 - **Container versus FSL installed on macOS:** results are close but not
   identical. FA differed by 0.002 on average inside the brain mask; the masks
   were identical. Use the container when results must match across machines.

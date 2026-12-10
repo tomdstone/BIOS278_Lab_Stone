@@ -23,8 +23,9 @@ Reproducibility of eddy:
     With the fixed seed (--seed) and the default --threads 1, rerunning on the
     same input gives bit-for-bit identical output. With more threads eddy is
     faster but no longer exactly repeatable: on test data, two runs differed by
-    about 0.001 in signal (mean signal ~200) and up to 0.001 in FA. The thread
-    count used is recorded in *_desc-preproc_dwi.json.
+    about 0.001 in signal (mean signal ~200) and up to 0.001 in FA. "--threads
+    auto" uses every CPU available to the process. The thread count used is
+    recorded in *_desc-preproc_dwi.json.
 
 BIDS input expected (sessions are optional):
     dataset/
@@ -55,7 +56,11 @@ Usage:
 
     # All subjects, custom output location, faster eddy (see "Reproducibility of eddy")
     julia --project=. pipeline.jl --bids-dir /path/to/dataset --all \
-        --output-dir /path/to/derivatives --threads 8
+        --output-dir /path/to/derivatives --threads auto
+
+    # Only sessions 01 and 02 of one subject (default: every session). Subject and
+    # session numbers match whatever their zero padding, so 1 finds sub-01.
+    julia --project=. pipeline.jl --bids-dir /path/to/dataset --subject 1 --session 1 2
 
     # Tensor fit only, on the uncorrected data
     julia --project=. pipeline.jl --bids-dir /path/to/dataset --subject 01 --skip-preprocessing
@@ -205,24 +210,60 @@ end
 
 
 """
-    find_dwi_runs(bids_dir, subject) -> Vector{String}
+    match_label(requested, available) -> Union{String, Nothing}
 
-All `*_dwi.nii[.gz]` images for a subject, in `sub-X/dwi` and `sub-X/ses-*/dwi`.
+Find a requested subject or session label among those in the dataset. An exact
+match wins. Otherwise a number matches whatever its zero padding, so "1", "01"
+and "001" all find `sub-01`. Returns `nothing` if there is no match; it is an
+error if the number matches several differently padded labels.
 """
-function find_dwi_runs(bids_dir::AbstractString, subject::AbstractString)
+function match_label(requested::AbstractString, available)
+    requested in available && return String(requested)
+    is_number(label) = occursin(r"^[0-9]+$", label)
+    is_number(requested) || return nothing
+    value(label) = lstrip(label, '0')
+    matches = [label for label in available if is_number(label) && value(label) == value(requested)]
+    length(matches) > 1 && error("\"$requested\" matches several labels: " * join(matches, ", "))
+    return isempty(matches) ? nothing : String(only(matches))
+end
+
+
+"""
+    find_dwi_runs(bids_dir, subject, sessions = nothing) -> Vector{String}
+
+The `*_dwi.nii[.gz]` images for a subject.
+
+With `sessions = nothing`, everything is returned: `sub-X/dwi` and every
+`sub-X/ses-*/dwi`. With a list of session labels (without the `ses-` prefix),
+only those sessions are searched, and it is an error if the subject lacks one.
+Session numbers match whatever their zero padding (see `match_label`).
+"""
+function find_dwi_runs(bids_dir::AbstractString, subject::AbstractString, sessions = nothing)
     subject_dir = joinpath(bids_dir, "sub-$subject")
     isdir(subject_dir) || error("Subject directory not found: $subject_dir")
 
-    dwi_dirs = [joinpath(subject_dir, "dwi")]
-    for name in sort(readdir(subject_dir))
-        startswith(name, "ses-") && push!(dwi_dirs, joinpath(subject_dir, name, "dwi"))
+    available = [replace(name, r"^ses-" => "") for name in sort(readdir(subject_dir))
+                 if startswith(name, "ses-") && isdir(joinpath(subject_dir, name))]
+    if sessions === nothing
+        dwi_dirs = [joinpath(subject_dir, "dwi"); [joinpath(subject_dir, "ses-$ses", "dwi") for ses in available]]
+        searched = "under $subject_dir"
+    else
+        matched = [match_label(ses, available) for ses in sessions]
+        missing_sessions = sessions[matched .=== nothing]
+        isempty(missing_sessions) || error(
+            "sub-$subject has no session " * join(missing_sessions, ", ") * " (" *
+            (isempty(available) ? "the subject has no ses-* folders; leave out --session" :
+                                  "available: " * join(available, ", ")) * ")")
+        matched = unique(matched)
+        dwi_dirs = [joinpath(subject_dir, "ses-$ses", "dwi") for ses in matched]
+        searched = "in session " * join(matched, ", ")
     end
 
     runs = String[]
     for dwi_dir in filter(isdir, dwi_dirs), name in sort(readdir(dwi_dir))
         occursin(r"_dwi\.nii(\.gz)?$", name) && push!(runs, joinpath(dwi_dir, name))
     end
-    isempty(runs) && error("No *_dwi.nii[.gz] files found for sub-$subject under $subject_dir")
+    isempty(runs) && error("No *_dwi.nii[.gz] files found for sub-$subject $searched")
     return runs
 end
 
@@ -599,10 +640,13 @@ function parse_arguments(args)
             help = bids_dir_help
             default = default_bids_dir
         "--subject"
-            help = "subject to process, with or without the sub- prefix"
+            help = "subject to process, with or without the sub- prefix; numbers match whatever their zero padding (1 finds sub-01)"
         "--all"
             help = "process every subject in the dataset"
             action = :store_true
+        "--session"
+            help = "session(s) to process, with or without the ses- prefix, e.g. --session 1 2; numbers match whatever their zero padding (default: all)"
+            nargs = '+'
         "--output-dir"
             help = output_dir_help
         "--skip-preprocessing"
@@ -626,9 +670,8 @@ function parse_arguments(args)
             arg_type = Int
             default = 42
         "--threads"
-            help = "number of CPU threads for eddy; more is faster, but only 1 gives bit-for-bit identical reruns"
-            arg_type = Int
-            default = 1
+            help = "number of CPU threads for eddy, or \"auto\" for every CPU available to this process; more is faster, but only 1 gives bit-for-bit identical reruns"
+            default = "1"
     end
     return parse_args(args, settings)
 end
@@ -641,8 +684,30 @@ function main(args)
         @error "Specify exactly one of --subject or --all"
         return 2
     end
-    if options["seed"] < 1 || options["threads"] < 1 || !(0 < options["bet-f"] < 1)
-        @error "--seed and --threads must be positive, and --bet-f must be between 0 and 1"
+    if options["seed"] < 1
+        @error "--seed must be positive"
+        return 2
+    end
+    if !(0 < options["bet-f"] < 1)
+        @error "--bet-f must be between 0 and 1"
+        return 2
+    end
+
+    # "auto" counts the CPUs this process may use, which respects the limits set
+    # by a job scheduler or by Docker (--cpus, --cpuset-cpus); it is the same
+    # count Julia uses for `julia --threads auto`.
+    threads = options["threads"] == "auto" ? Int(ccall(:jl_effective_threads, Int32, ())) :
+              tryparse(Int, options["threads"])
+    if threads === nothing || threads < 1
+        @error "--threads must be a positive whole number or \"auto\""
+        return 2
+    end
+
+    # nothing = every session (and data that is not in a session folder)
+    sessions = isempty(options["session"]) || options["session"] == ["all"] ? nothing :
+               unique(replace(ses, r"^ses-" => "") for ses in options["session"])
+    if sessions !== nothing && "all" in sessions
+        @error "--session takes either \"all\" or a list of sessions, not both"
         return 2
     end
 
@@ -678,7 +743,7 @@ function main(args)
         b0_threshold = options["b0-threshold"],
         bet_f = options["bet-f"],
         seed = options["seed"],
-        threads = options["threads"],
+        threads = threads,
     )
 
     fsl = try
@@ -688,16 +753,34 @@ function main(args)
         return 2
     end
 
-    subjects = options["all"] ? get_subjects(bids_dir) : [replace(options["subject"], r"^sub-" => "")]
+    subjects = get_subjects(bids_dir)
     if isempty(subjects)
         @error "No sub-* directories found in $bids_dir"
         return 2
+    end
+    if !options["all"]
+        requested = replace(options["subject"], r"^sub-" => "")
+        subject = try
+            match_label(requested, subjects)
+        catch err
+            @error "--subject " * sprint(showerror, err)
+            return 2
+        end
+        if subject === nothing
+            shown = join(first(subjects, 10), ", ") * (length(subjects) > 10 ? ", ..." : "")
+            @error "Subject $requested not found in $bids_dir (available: $shown)"
+            return 2
+        end
+        subjects = [subject]
     end
 
     @info "$PIPELINE_NAME $PIPELINE_VERSION | FSL $(fsl.version) | Julia $VERSION"
     @info "Input: $bids_dir"
     @info "Output: $output_dir"
     @info "Subjects ($(length(subjects))): $(join(subjects, ", "))"
+    @info "Sessions: $(sessions === nothing ? "all" : join(sessions, ", "))"
+    params.skip_preprocessing ||
+        @info "Eddy threads: $threads$(options["threads"] == "auto" ? " (auto)" : "")"
 
     try
         mkpath(output_dir)
@@ -710,7 +793,7 @@ function main(args)
     failed = String[]
     for subject in subjects
         try
-            for dwi_file in find_dwi_runs(bids_dir, subject)
+            for dwi_file in find_dwi_runs(bids_dir, subject, sessions)
                 process_run(dwi_file, bids_dir, output_dir, params, fsl)
             end
         catch err

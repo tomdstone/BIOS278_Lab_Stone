@@ -32,13 +32,16 @@ results at `/out`. The pipeline looks in those two places, so no path options
 are needed:
 
 ```bash
-docker run --rm --user "$(id -u):$(id -g)" \
+docker run --rm \
     -v /path/to/bids:/data:ro \
     -v /path/to/derivatives:/out \
     dwi-pipeline:0.1.0 --subject 01
 ```
 
-- `--user` makes the results belong to you instead of root.
+- Results get the user and group of the results folder, not root. The container
+  starts as root, as Docker containers do, and the pipeline switches to the
+  folder's user and group before writing anything. `docker run --user` is not needed,
+  but still works.
 - `:ro` mounts the dataset read-only, so the pipeline cannot change it.
 - Use `--all` in place of `--subject 01` to process every subject.
 - If nothing is mounted at `/out`, results go into the dataset itself, under

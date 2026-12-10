@@ -68,6 +68,11 @@ Default paths:
     /data and /out, so mounting a dataset at /data (and, optionally, a results
     folder at /out) is enough.
 
+File ownership:
+    If the pipeline is started as root, as Docker does by default, it switches
+    to the user and group that own the output folder before writing anything,
+    so results do not end up owned by root.
+
 Acquisition parameters:
     eddy needs the phase-encoding direction and total readout time. They are read
     from PhaseEncodingDirection and TotalReadoutTime in the DWI's JSON sidecar, or
@@ -531,6 +536,44 @@ end
 
 
 # ----------------------------------------------------------------------------
+# File ownership
+# ----------------------------------------------------------------------------
+
+"""
+    match_output_owner(output_dir)
+
+When running as root, switch to the user and group that own the output location,
+so the results belong to them and not to root. Docker starts containers as root
+unless told otherwise, which is the case this is for; it does the same job as
+`docker run --user "\$(id -u):\$(id -g)"`.
+
+The owner is taken from `output_dir`, or from its nearest existing parent if it
+has not been created yet. Nothing happens when the pipeline is not running as
+root or when that location belongs to root's user and group.
+"""
+function match_output_owner(output_dir)
+    ccall(:geteuid, Cuint, ()) == 0 || return
+    existing = output_dir
+    while !ispath(existing)
+        existing = dirname(existing)
+    end
+    owner = stat(existing)
+    owner.uid == 0 && owner.gid == 0 && return
+
+    # Order matters: the groups can only be changed while still root.
+    switched = ccall(:setgroups, Cint, (Csize_t, Ptr{Cvoid}), 0, C_NULL) == 0 &&
+               ccall(:setgid, Cint, (Cuint,), owner.gid) == 0 &&
+               ccall(:setuid, Cint, (Cuint,), owner.uid) == 0
+    if switched
+        @info "Started as root; now running as user:group $(owner.uid):$(owner.gid), the owner of $existing"
+    else
+        @warn "Started as root and could not switch to the owner of $existing; results will belong to root"
+    end
+    return
+end
+
+
+# ----------------------------------------------------------------------------
 # Command line
 # ----------------------------------------------------------------------------
 
@@ -627,6 +670,7 @@ function main(args)
         options["output-dir"] !== nothing ? options["output-dir"] :
         isdir(preset_output_dir) ? preset_output_dir :
         joinpath(bids_dir, "derivatives", PIPELINE_NAME))
+    match_output_owner(output_dir)
     params = (
         skip_preprocessing = options["skip-preprocessing"],
         pe_direction = options["pe-direction"],

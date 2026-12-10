@@ -8,8 +8,8 @@
 #
 # Process a subject. Mount the BIDS dataset at /data and a folder for results at
 # /out; the pipeline looks in those two places, so no path options are needed.
-# --user makes the results belong to you rather than to root:
-#     docker run --rm --user "$(id -u):$(id -g)" \
+# Results get the user and group of the results folder, not root (see below):
+#     docker run --rm \
 #         -v /path/to/bids:/data:ro -v /path/to/derivatives:/out \
 #         dwi-pipeline:0.1.0 --subject 01
 #
@@ -77,5 +77,10 @@ COPY pipeline.jl ./
 
 WORKDIR /data
 
+# The container starts as root, Docker's default, and the pipeline then switches
+# to the user and group that own the output folder (match_output_owner in pipeline.jl), so
+# results are not left owned by root. This cannot be a USER line here, because
+# that user is only known once a folder is mounted. `docker run --user` still
+# works and skips the switch.
 ENTRYPOINT ["julia", "/opt/pipeline/pipeline.jl"]
 CMD ["--help"]
